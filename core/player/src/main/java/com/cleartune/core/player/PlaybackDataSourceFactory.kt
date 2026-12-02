@@ -8,6 +8,9 @@ import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.ContentMetadata
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import okhttp3.Call
+import okhttp3.Request
 
 /** Uses the disk cache only for network streams; downloaded and content URIs stay direct. */
 @UnstableApi
@@ -16,13 +19,18 @@ internal class PlaybackDataSourceFactory(
     private val directFactory: DataSource.Factory,
     private val reviseKey: (String) -> String = { it },
     private val canWrite: () -> Boolean = { true },
+    private val preloadHttpClient: Call.Factory? = null,
     private val isOffline: () -> Boolean,
 ) : DataSource.Factory {
-    private val cachedFactory = CacheDataSource.Factory().setCache(cache)
-        .setUpstreamDataSourceFactory(directFactory)
+    private val cachedFactory = createCachedFactory(2 * 1024 * 1024L, directFactory)
+    private val offlineFactory = CacheDataSource.Factory().setCache(cache)
+        .setCacheWriteDataSinkFactory(null)
+
+    private fun createCachedFactory(fragmentBytes: Long, upstream: DataSource.Factory) = CacheDataSource.Factory().setCache(cache)
+        .setUpstreamDataSourceFactory(upstream)
         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
         .setCacheWriteDataSinkFactory {
-            val sink = androidx.media3.datasource.cache.CacheDataSink(cache, 2 * 1024 * 1024L)
+            val sink = androidx.media3.datasource.cache.CacheDataSink(cache, fragmentBytes)
             object : androidx.media3.datasource.DataSink {
                 var writing = false
                 override fun open(spec: DataSpec) { if (canWrite()) { sink.open(spec); writing = true } }
@@ -33,8 +41,15 @@ internal class PlaybackDataSourceFactory(
                 override fun close() { if (writing) { writing = false; sink.close() } }
             }
         }
-    private val offlineFactory = CacheDataSource.Factory().setCache(cache)
-        .setCacheWriteDataSinkFactory(null)
+    fun createPreloadDataSource(): PreloadDataSource {
+        val calls = preloadHttpClient?.let(::PreloadHttpCalls)
+        val upstream = calls?.let { OkHttpDataSource.Factory(it) } ?: directFactory
+        // Publish the prefix in smaller spans so playback can reuse a partial load.
+        val source = createCachedFactory(128 * 1024L, upstream).createDataSource()
+        return PreloadDataSource(source) { calls?.cancel() }
+    }
+
+    fun canPreload(): Boolean = !isOffline() && canWrite()
 
     override fun createDataSource(): DataSource = RoutingDataSource(
         cache = cache,
@@ -44,6 +59,26 @@ internal class PlaybackDataSourceFactory(
         isOffline = isOffline,
         reviseKey = reviseKey,
     )
+}
+
+@UnstableApi
+internal class PreloadDataSource(source: DataSource, val cancel: () -> Unit) : DataSource by source
+
+private class PreloadHttpCalls(private val client: Call.Factory) : Call.Factory {
+    private var call: Call? = null
+    private var cancelled = false
+
+    @Synchronized
+    override fun newCall(request: Request): Call = client.newCall(request).also {
+        call = it
+        if (cancelled) it.cancel()
+    }
+
+    @Synchronized
+    fun cancel() {
+        cancelled = true
+        call?.cancel()
+    }
 }
 
 @UnstableApi
@@ -112,20 +147,25 @@ private class RoutingDataSource(
     }
 }
 
-private fun Uri.isHttpStream(): Boolean = scheme.equals("http", true) || scheme.equals("https", true)
+internal fun Uri.isHttpStream(): Boolean = scheme.equals("http", true) || scheme.equals("https", true)
+
+@UnstableApi
+internal fun Cache.contentLength(key: String): Long = ContentMetadata.getContentLength(getContentMetadata(key))
+
+@UnstableApi
+internal fun Cache.isComplete(key: String): Boolean {
+    val length = contentLength(key)
+    return length > 0 && isCached(key, 0, length)
+}
 
 /** Only complete variants of the same server/account/song can replace the requested quality. */
 @UnstableApi
 internal fun offlinePlaybackCacheKey(cache: Cache, requested: String): String {
-    fun complete(key: String): Boolean {
-        val length = ContentMetadata.getContentLength(cache.getContentMetadata(key))
-        return length > 0 && cache.isCached(key, 0, length)
-    }
-    if (complete(requested)) return requested
+    if (cache.isComplete(requested)) return requested
     if (!requested.startsWith("cleartune:v2:") || ":maxBitRate=" !in requested) return requested
     val identity = requested.substringBeforeLast(":maxBitRate=")
     return cache.keys.asSequence()
-        .filter { it.substringBeforeLast(":maxBitRate=") == identity && complete(it) }
+        .filter { it.substringBeforeLast(":maxBitRate=") == identity && cache.isComplete(it) }
         .sorted()
         .maxByOrNull {
             it.substringAfterLast(":maxBitRate=").substringBefore(":format=")

@@ -439,7 +439,7 @@ class PlayerConnection(context: Context) {
     }
 }
 
-private object SessionSongMetadata {
+internal object SessionSongMetadata {
     private const val PREFIX = "com.cleartune.song."
     private const val ARTIST_ID = "${PREFIX}artist_id"
     private const val ALBUM_ID = "${PREFIX}album_id"
@@ -479,6 +479,8 @@ private object SessionSongMetadata {
         song.createdAt?.let { putLong(CREATED_AT, it) }
     }
 
+    fun bitRate(item: MediaItem): Int? = item.mediaMetadata.extras.optionalInt(BIT_RATE)
+
     fun read(item: MediaItem): Song {
         val metadata = item.mediaMetadata
         val extras = metadata.extras
@@ -497,7 +499,7 @@ private object SessionSongMetadata {
             coverArtId = extras?.getString(COVER_ART_ID),
             contentType = extras?.getString(CONTENT_TYPE),
             suffix = extras?.getString(SUFFIX),
-            bitRate = extras.optionalInt(BIT_RATE),
+            bitRate = bitRate(item),
             sizeBytes = extras.optionalLong(SIZE_BYTES),
             playCount = extras?.getLong(PLAY_COUNT, 0) ?: 0,
             lastPlayedAt = extras.optionalLong(LAST_PLAYED_AT),

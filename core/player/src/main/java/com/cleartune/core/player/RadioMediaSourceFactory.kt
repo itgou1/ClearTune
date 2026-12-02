@@ -16,10 +16,7 @@ internal class RadioMediaSourceFactory private constructor(
         this(DefaultMediaSourceFactory(songDataSourceFactory), DefaultMediaSourceFactory(radioDataSourceFactory))
 
     override fun createMediaSource(mediaItem: MediaItem): MediaSource {
-        val isRadio = mediaItem.mediaMetadata.extras
-            ?.getBoolean("com.cleartune.song.is_radio", false) == true ||
-            mediaItem.localConfiguration?.customCacheKey?.startsWith("cleartune:radio:") == true
-        return if (isRadio) {
+        return if (mediaItem.isRadioStream()) {
             // HLS rejects a custom cache key. Selecting the direct factory also keeps
             // all child requests (playlist refreshes, segments, keys) out of the cache.
             radioFactory.createMediaSource(mediaItem.buildUpon().setCustomCacheKey(null).build())
@@ -28,3 +25,8 @@ internal class RadioMediaSourceFactory private constructor(
         }
     }
 }
+
+@UnstableApi
+internal fun MediaItem.isRadioStream(): Boolean =
+    mediaMetadata.extras?.getBoolean("com.cleartune.song.is_radio", false) == true ||
+        localConfiguration?.customCacheKey?.startsWith("cleartune:radio:") == true

@@ -103,6 +103,29 @@ class PlayerMenusValidationTest {
         screenshot("queue-other-more.png")
     }
 
+    @Test fun queueKeepsVisibleRowsInPlaceWhenCurrentSongChanges() = models { music, player ->
+        val songs = List(24) { Song("queue-$it", "队列歌曲 $it") }
+        val initialIndex = 8
+        val nextIndex = 10
+        var current by mutableStateOf(PlayerUiState())
+        ui.setContent { ClearTuneTheme { QueueScreen(current, player, music, {}, {}, {}, {}) } }
+
+        // The queue can arrive after the screen is composed.
+        ui.runOnIdle {
+            current = PlayerUiState(queue = songs, currentSong = songs[initialIndex], currentIndex = initialIndex)
+        }
+        val firstVisibleSong = ui.onNodeWithText(songs[initialIndex].title)
+        val nextSong = ui.onNodeWithText(songs[nextIndex].title)
+        val initialTop = firstVisibleSong.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top
+        val nextTop = nextSong.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top
+        assertTrue(nextTop > initialTop)
+
+        ui.runOnIdle { current = current.copy(currentSong = songs[nextIndex], currentIndex = nextIndex) }
+
+        assertEquals(initialTop, firstVisibleSong.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top, 1f)
+        assertEquals(nextTop, nextSong.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top, 1f)
+    }
+
     private fun queue(check: () -> Unit) = models { music, player ->
         ui.setContent { ClearTuneTheme { QueueScreen(state, player, music, {}, {}, {}, {}) } }
         check()

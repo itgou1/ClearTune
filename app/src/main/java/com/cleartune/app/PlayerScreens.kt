@@ -113,6 +113,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -1190,6 +1191,7 @@ internal fun QueueScreen(
         }
     }
     val listState = rememberLazyListState()
+    var hasPositionedQueue by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -1204,9 +1206,13 @@ internal fun QueueScreen(
     val queueClearedMessage = stringResource(R.string.queue_cleared)
     val undoLabel = stringResource(R.string.undo_action)
 
-    LaunchedEffect(state.currentIndex, state.queue.size) {
-        if (draggedItemIndex == null && state.currentIndex in state.queue.indices) {
-            listState.scrollToItem(state.currentIndex)
+    val hasQueue = state.queue.isNotEmpty()
+    LaunchedEffect(hasQueue) {
+        if (hasQueue && !hasPositionedQueue) {
+            hasPositionedQueue = true
+            if (state.currentIndex in state.queue.indices) {
+                listState.scrollToItem(state.currentIndex)
+            }
         }
     }
 
@@ -1266,7 +1272,7 @@ internal fun QueueScreen(
                 mode = state.mode,
                 onMode = playerViewModel::setMode,
             )
-            if (state.queue.isEmpty()) {
+            if (!hasQueue) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()

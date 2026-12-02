@@ -32,6 +32,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import okhttp3.OkHttpClient
 import java.io.File
 
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
@@ -41,6 +42,7 @@ class PlaybackService : MediaLibraryService() {
     private val playbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val cacheScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var playbackCache: SimpleCache? = null
+    private var nextTrackPreloader: NextTrackPreloader? = null
     private var volumeNormalizationEnabled = true
     private var equalizerSettings = EqualizerSettings()
     private var equalizerTransitionJob: Job? = null
@@ -145,6 +147,7 @@ class PlaybackService : MediaLibraryService() {
                 },
                 reviseKey = { AudioFileRevision.cacheKey(this, it) },
                 canWrite = { PlaybackCacheStore.canWrite(this) },
+                preloadHttpClient = OkHttpClient(),
             )
         }.onFailure {
             Log.w(TAG, "Playback cache is unavailable; continuing without disk cache", it)
@@ -172,6 +175,12 @@ class PlaybackService : MediaLibraryService() {
         if (audioSessionId > 0) player.audioSessionId = audioSessionId
         player.addListener(playerListener)
         player.addAnalyticsListener(audioStartupListener)
+        val cache = playbackCache
+        if (cache != null && playbackDataSourceFactory is PlaybackDataSourceFactory) {
+            nextTrackPreloader = NextTrackPreloader(playbackScope, cache, playbackDataSourceFactory) {
+                AudioFileRevision.cacheKey(this, it)
+            }.also(player::addListener)
+        }
         val sessionPlayer = object : AudioStartupPlayer(player, audioStartupGate) {
             // Headsets and system controls must skip tracks just like the in-app button,
             // including doing nothing at the start of a non-looping queue.
@@ -235,6 +244,10 @@ class PlaybackService : MediaLibraryService() {
         PlaybackCacheStore.currentMediaKey = null
         PlaybackCacheStore.currentLocalUri = null
         audioStartupGate.close()
+        nextTrackPreloader?.let {
+            player.removeListener(it)
+            it.close()
+        }
         playbackScope.cancel()
         cacheScope.cancel()
         equalizerController.close()

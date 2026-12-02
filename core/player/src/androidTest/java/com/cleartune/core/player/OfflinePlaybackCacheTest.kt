@@ -2,6 +2,8 @@ package com.cleartune.core.player
 
 import android.net.Uri
 import androidx.media3.common.C
+import androidx.media3.common.FlagSet
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -16,16 +18,26 @@ import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.ShuffleOrder
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -114,6 +126,171 @@ class OfflinePlaybackCacheTest {
         assertEquals(f.key(), offlinePlaybackCacheKey(f.cache, f.key()))
         assertThrows(IOException::class.java) { f.read(f.key()) }
         assertEquals(0, f.upstreamOpens)
+    }
+
+    @Test fun preloadsActualNextItemWhenCurrentHasEnoughBufferedAudioDespiteCacheGap() = fixture { f ->
+        val current = f.key()
+        val sequential = f.key(song = "sequential")
+        val shuffled = f.key(song = "shuffled")
+        // A declared length and a cached tail still leave an uncached middle range.
+        f.seed(current, length = 1024)
+        f.seed(current, length = 1024, position = f.audio.size - 1024)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val job = Job()
+        val listener = NextTrackPreloader(CoroutineScope(job + Dispatchers.Main.immediate), f.cache, f.factory()) { it }
+        var player: ExoPlayer? = null
+        lateinit var playing: Player
+        val events = Player.Events(FlagSet.Builder().build())
+        val durationMs = 120_000L
+        var positionMs = 20_000L
+        var bufferedMs = 64_999L
+
+        try {
+            instrumentation.runOnMainSync {
+                val activePlayer = ExoPlayer.Builder(f.context).build()
+                player = activePlayer
+                // Drive the preload listener independently of the renderer's look-ahead.
+                playing = object : ForwardingPlayer(activePlayer) {
+                    override fun isPlaying(): Boolean = true
+                    override fun getPlaybackState(): Int = Player.STATE_READY
+                    override fun getCurrentPosition(): Long = positionMs
+                    override fun getBufferedPosition(): Long = bufferedMs
+                    override fun getDuration(): Long = durationMs
+                }
+                activePlayer.setMediaItems(listOf(current, sequential, shuffled).map { key ->
+                    MediaItem.Builder().setUri(f.url).setCustomCacheKey(key).build()
+                })
+                activePlayer.setShuffleOrder(ShuffleOrder.DefaultShuffleOrder(intArrayOf(0, 2, 1), 0L))
+                listener.onEvents(playing, events)
+            }
+            runBlocking { delay(1_250) }
+            assertEquals(0, f.upstreamOpens)
+
+            instrumentation.runOnMainSync {
+                playing.shuffleModeEnabled = true
+                listener.onEvents(playing, events)
+                // Reaching the high watermark need not produce a player callback.
+                bufferedMs = 65_000L
+            }
+            runBlocking {
+                withTimeout(5_000) { while (!f.cache.isComplete(shuffled)) delay(20) }
+            }
+            assertEquals(1, f.upstreamOpens)
+            assertFalse(f.cache.keys.contains(sequential))
+            assertFalse(f.cache.isComplete(current))
+
+            instrumentation.runOnMainSync {
+                positionMs = 110_000L
+                bufferedMs = 119_000L
+                playing.shuffleModeEnabled = false
+                listener.onEvents(playing, events)
+            }
+            runBlocking { delay(1_250) }
+            assertEquals(1, f.upstreamOpens)
+
+            // The entire last ten seconds suffice, even though they are below both watermarks.
+            instrumentation.runOnMainSync { bufferedMs = durationMs }
+            runBlocking {
+                withTimeout(5_000) { while (!f.cache.isComplete(sequential)) delay(20) }
+            }
+            assertEquals(2, f.upstreamOpens)
+            assertArrayEquals(f.audio, f.read(sequential))
+            assertEquals(2, f.upstreamOpens)
+            assertFalse(f.cache.isComplete(current))
+        } finally {
+            runBlocking { job.cancelAndJoin() }
+            instrumentation.runOnMainSync { player?.release() }
+        }
+    }
+
+    @Test fun lowBufferAndSeekCancelPreloadUntilHighWatermarkReturns() = fixture { f ->
+        val current = f.key()
+        val next = f.key(song = "next")
+        val upstreamReading = List(2) { CountDownLatch(1) }
+        val upstreamClosed = List(2) { CountDownLatch(1) }
+        val releaseRead = CountDownLatch(1)
+        val sources = f.factory { upstream ->
+            object : DataSource by upstream {
+                private var blockedAttempt: Int? = null
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val attempt = f.upstreamOpens - 1
+                    val reading = upstreamReading.getOrNull(attempt) ?: return upstream.read(buffer, offset, length)
+                    blockedAttempt = attempt
+                    reading.countDown()
+                    try {
+                        releaseRead.await(10, TimeUnit.SECONDS)
+                    } catch (interrupted: InterruptedException) {
+                        throw InterruptedIOException("Preload read interrupted").apply { initCause(interrupted) }
+                    }
+                    throw IOException("Test released the blocked read")
+                }
+
+                override fun close() {
+                    try {
+                        upstream.close()
+                    } finally {
+                        blockedAttempt?.let { upstreamClosed[it].countDown() }
+                    }
+                }
+            }
+        }
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val job = Job()
+        val listener = NextTrackPreloader(CoroutineScope(job + Dispatchers.Main.immediate), f.cache, sources) { it }
+        var player: ExoPlayer? = null
+        lateinit var playing: Player
+        var positionMs = 0L
+        var bufferedMs = 45_000L
+
+        try {
+            instrumentation.runOnMainSync {
+                val activePlayer = ExoPlayer.Builder(f.context).build()
+                player = activePlayer
+                playing = object : ForwardingPlayer(activePlayer) {
+                    override fun isPlaying(): Boolean = true
+                    override fun getPlaybackState(): Int = Player.STATE_READY
+                    override fun getCurrentPosition(): Long = positionMs
+                    override fun getBufferedPosition(): Long = bufferedMs
+                    override fun getDuration(): Long = 120_000L
+                }
+                activePlayer.setMediaItems(listOf(current, next).map { key ->
+                    MediaItem.Builder().setUri(f.url).setCustomCacheKey(key).build()
+                })
+                listener.onEvents(playing, Player.Events(FlagSet.Builder().build()))
+            }
+            assertTrue("Preload must begin with a 45-second buffer", upstreamReading[0].await(5, TimeUnit.SECONDS))
+
+            instrumentation.runOnMainSync { positionMs = 25_000L }
+            assertFalse("Exactly 20 seconds keeps the active request", upstreamClosed[0].await(750, TimeUnit.MILLISECONDS))
+            instrumentation.runOnMainSync { positionMs++ }
+            assertTrue("Below 20 seconds the blocked request must be released", upstreamClosed[0].await(3, TimeUnit.SECONDS))
+
+            instrumentation.runOnMainSync { bufferedMs = positionMs + 30_000L }
+            runBlocking { delay(750) }
+            assertEquals(1, f.upstreamOpens)
+
+            instrumentation.runOnMainSync { bufferedMs = positionMs + 45_000L }
+            assertTrue("Refilling the buffer must restart preload", upstreamReading[1].await(5, TimeUnit.SECONDS))
+
+            instrumentation.runOnMainSync {
+                positionMs += 15_000L // 30 seconds remain buffered and playback stays READY.
+                listener.onEvents(playing, Player.Events(FlagSet.Builder().add(Player.EVENT_POSITION_DISCONTINUITY).build()))
+            }
+            assertTrue("Seeking must release the request above the low watermark", upstreamClosed[1].await(3, TimeUnit.SECONDS))
+            runBlocking { delay(750) }
+            assertEquals(2, f.upstreamOpens)
+
+            instrumentation.runOnMainSync { bufferedMs = positionMs + 45_000L }
+            runBlocking {
+                withTimeout(5_000) { while (!f.cache.isComplete(next)) delay(20) }
+            }
+            assertEquals(3, f.upstreamOpens)
+        } finally {
+            releaseRead.countDown()
+            runBlocking { job.cancelAndJoin() }
+            instrumentation.runOnMainSync { player?.release() }
+        }
     }
 
     @Test fun otherAccountsSongsAndServersCannotSupplyOfflineAudio() = fixture { f ->
@@ -214,17 +391,18 @@ class OfflinePlaybackCacheTest {
         }.array()
         var allowWrites = true
         var offline = false
-        var upstreamOpens = 0
+        private val opens = AtomicInteger()
+        val upstreamOpens get() = opens.get()
         val url = "https://music.invalid/rest/stream.view?u=alice&id=song&t=fresh&s=new"
 
         fun key(quality: String = "", song: String = "song", user: String = "alice"): String =
             playbackCacheKey(song, url.replace("u=alice", "u=$user") + quality)!!
 
-        fun seed(key: String, audio: ByteArray = this.audio, length: Int = audio.size) {
+        fun seed(key: String, audio: ByteArray = this.audio, length: Int = audio.size, position: Int = 0) {
             val source = CacheDataSource.Factory().setCache(cache)
                 .setUpstreamDataSourceFactory { ByteArrayDataSource(audio) }.createDataSource()
             try {
-                source.open(DataSpec.Builder().setUri(url).setKey(key).build())
+                source.open(DataSpec.Builder().setUri(url).setKey(key).setPosition(position.toLong()).build())
                 val buffer = ByteArray(length)
                 var offset = 0
                 while (offset < length) {
@@ -240,16 +418,16 @@ class OfflinePlaybackCacheTest {
             cache = SimpleCache(directory, NoOpCacheEvictor(), provider)
         }
 
-        fun factory(): DataSource.Factory {
+        fun factory(wrapUpstream: (DataSource) -> DataSource = { it }): PlaybackDataSourceFactory {
             val upstream = DataSource.Factory {
                 val bytes = ByteArrayDataSource(audio)
-                object : DataSource by bytes {
+                wrapUpstream(object : DataSource by bytes {
                     override fun open(dataSpec: DataSpec): Long {
-                        upstreamOpens++
+                        opens.incrementAndGet()
                         if (offline) throw IOException("Test network is disconnected")
                         return bytes.open(dataSpec)
                     }
-                }
+                })
             }
             return PlaybackDataSourceFactory(
                 cache = cache,
