@@ -80,6 +80,7 @@ internal fun FullSettingsScreen(
     onBack: () -> Unit,
     onEqualizer: () -> Unit,
     onLogout: () -> Unit,
+    onCharts: () -> Unit = {},
 ) {
     var cachePage by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     if (cachePage) { CacheManagementScreen { cachePage = false }; return }
@@ -168,6 +169,9 @@ internal fun FullSettingsScreen(
                 )
             }
 
+            SettingsGroup("发现音乐") {
+                SettingsRow(icon = Icons.Rounded.Tune, title = "排行榜与音源", onClick = onCharts)
+            }
             SettingsGroup(stringResource(R.string.settings_play_quality)) {
                 SettingsRow(
                     icon = Icons.Rounded.Tune,

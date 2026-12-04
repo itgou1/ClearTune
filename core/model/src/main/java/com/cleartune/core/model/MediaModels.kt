@@ -53,7 +53,10 @@ data class Song(
     val createdAt: Long? = null,
     val replayGain: ReplayGain? = null,
     val isRadio: Boolean = false,
-)
+    val chart: ChartVersion? = null,
+) {
+    val external: Boolean get() = chart?.external == true || id.startsWith("ct-chart:")
+}
 
 data class InternetRadioStation(
     val id: String,

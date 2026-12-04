@@ -8,6 +8,8 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
@@ -25,6 +27,9 @@ import com.cleartune.core.datastore.MobileAudioQuality
 import com.cleartune.core.datastore.ThemeMode
 import com.cleartune.core.model.DownloadState
 import com.cleartune.core.model.PlaybackMode
+import com.cleartune.core.model.ChartEntry
+import com.cleartune.core.model.MusicChart
+import com.cleartune.core.model.fromChart
 import com.cleartune.core.model.accountStorageKey
 import com.cleartune.core.player.PlaybackStatus
 import java.io.File
@@ -98,26 +103,19 @@ class PlaybackAcceptanceTest {
         awaitPlaying()
     }
 
-    @Test fun selectingTheCurrentSongDoesNotRestartOrReplaceItsQueue() = connected { _ ->
+    @Test fun selectingCurrentSongRebuildsEvenWhilePausedOrPlaying() = connected { _ ->
         val songs = music.libraryState.value.songs
         instrumentation.runOnMainSync { player.play(songs, 1) }
         awaitPlaying(songs[1].id)
-        await("playback progress") { player.state.value.positionMs > 1_000 }
-        val before = player.state.value
-        instrumentation.runOnMainSync { player.play(listOf(songs[1], songs[0]), 0) }
-        await("playback continues") { player.state.value.positionMs > before.positionMs + 500 }
-        assertEquals(before.queue.map { it.id }, player.state.value.queue.map { it.id })
-        assertEquals(before.currentIndex, player.state.value.currentIndex)
-
-        instrumentation.runOnMainSync { player.togglePlayPause() }
-        await("paused") { player.state.value.status == PlaybackStatus.PAUSED }
-        val pausedPosition = player.state.value.positionMs
-        instrumentation.runOnMainSync { player.play(listOf(songs[1]), 0) }
-        awaitPlaying(songs[1].id)
-        // The UI position is sampled periodically and may lead the exact pause point slightly.
-        assertTrue("Paused at $pausedPosition ms, resumed at ${player.state.value.positionMs} ms",
-            pausedPosition > 1_000 && player.state.value.positionMs >= pausedPosition - 500)
-        assertEquals(before.queue.map { it.id }, player.state.value.queue.map { it.id })
+        for (pause in listOf(false, true)) {
+            instrumentation.runOnMainSync { if (pause) player.togglePlayPause(); player.seekTo(8000) }
+            await("seek before reselecting") { player.state.value.positionMs >= 8000 }
+            instrumentation.runOnMainSync { player.play(songs, 1) }
+            await("selected row starts at zero") { player.state.value.currentSong?.id == songs[1].id &&
+                player.state.value.currentIndex == 1 && player.state.value.status == PlaybackStatus.PLAYING &&
+                player.state.value.positionMs < 3000 }
+            assertEquals(songs.map { it.id }, player.state.value.queue.map { it.id })
+        }
     }
 
     @Test fun lyricsModeSurvivesNextTrack() = connected { _ ->
@@ -233,6 +231,132 @@ class PlaybackAcceptanceTest {
         shell("wm dismiss-keyguard")
         shell("am start -n ${context.packageName}/.MainActivity")
         awaitPlaying()
+    }
+
+    @Test fun explicitLoginOnEmptyDeviceRestoresServerLibraryQueuePaused() {
+        val server = AcceptanceAudioServer(withServerQueue = true)
+        try {
+            connect(server)
+            await("server queue imported without starting playback") {
+                val state = player.state.value
+                state.queue.size == 3 && state.currentIndex == 1 && state.positionMs == 4200L &&
+                    state.status in setOf(PlaybackStatus.IDLE, PlaybackStatus.PAUSED)
+            }
+            assertEquals(listOf("accept-0", "accept-1", "accept-2"), player.state.value.queue.map { it.id })
+            assertTrue(server.requests.none { it.contains("/rest/stream") })
+        } finally {
+            if (::player.isInitialized) logout()
+            server.close()
+        }
+    }
+
+    @Test fun libraryPlayNextStillStartsFromEmptyOrRadioButCannotInterruptCharts() = connected { server ->
+        val songs = music.libraryState.value.songs
+        fun main(action: () -> Unit) = instrumentation.runOnMainSync(action)
+        assertTrue(player.state.value.queue.isEmpty())
+        main { player.playNext(songs[0]) }
+        awaitPlaying(songs[0].id)
+        assertEquals(listOf(songs[0].id), player.state.value.queue.map { it.id })
+        val station = com.cleartune.core.model.InternetRadioStation("test", "测试电台", "${server.url}stream/radio.wav")
+        main { player.playRadio(station) }
+        awaitPlaying(station.playbackId)
+        main { player.playNext(songs[1]) }
+        awaitPlaying(songs[1].id)
+        assertEquals(listOf(songs[1].id), player.state.value.queue.map { it.id })
+        val chart = songs[0].fromChart(ChartEntry(MusicChart.TOP, "top", songs[0].title, songs[0].artistName))
+        main { player.playChart(listOf(chart), 0, false) }
+        await("chart playing") { player.state.value.currentSong?.chart == chart.chart && player.state.value.status == PlaybackStatus.PLAYING }
+        main { player.playNext(songs[1]) }
+        await("reject library insertion") { player.message.value == "先播放曲库歌曲，再安排下一首" }
+        assertEquals(listOf(chart.chart), player.state.value.queue.map { it.chart })
+    }
+
+    @Test fun chartPlayerAndQueueRowsSkipWithoutRebuildingEditedQueue() = connected { _ ->
+        val chart = music.libraryState.value.songs.map {
+            it.fromChart(ChartEntry(MusicChart.TOP, it.id, it.title, it.artistName))
+        }
+        fun main(action: () -> Unit) = instrumentation.runOnMainSync(action)
+        main { player.playChart(chart, 0, false) }
+        awaitPlaying(chart[0].id)
+        main { player.move(2, 0); player.setMode(PlaybackMode.REPEAT_ALL) }
+        val order = listOf(chart[2], chart[0], chart[1])
+        fun checkTrack(index: Int) {
+            awaitPlaying(order[index].id)
+            val state = player.state.value
+            assertEquals(index, state.currentIndex)
+            assertEquals(order[index].chart, state.currentSong?.chart)
+            assertEquals(order.map { it.chart }, state.queue.map { it.chart })
+            assertEquals(PlaybackMode.REPEAT_ALL, state.mode)
+        }
+        await("edited chart queue") { player.state.value.currentIndex == 1 && player.state.value.mode == PlaybackMode.REPEAT_ALL }
+        ui.onNodeWithText(context.getString(R.string.now_playing_compact, chart[0].title)).performClick()
+        ui.onNodeWithContentDescription(context.getString(R.string.next_song)).performClick()
+        checkTrack(2)
+        ui.onNodeWithContentDescription(context.getString(R.string.previous_song)).performClick()
+        checkTrack(1)
+        ui.onNodeWithContentDescription(context.getString(R.string.play_queue)).performClick()
+        ui.onNode(hasText(order[0].title) and hasClickAction() and hasAnyAncestor(hasScrollAction())).performClick()
+        checkTrack(0)
+    }
+
+    @Test fun chartAndLibrarySwitchWithoutMixingEvenForIdenticalRecordingIds() = connected { _ ->
+        val songs = music.libraryState.value.songs
+        val chart = songs.take(2).map { it.fromChart(ChartEntry(MusicChart.TOP, it.id, it.title, it.artistName)) }
+        fun main(action: () -> Unit) = instrumentation.runOnMainSync(action)
+        main { player.play(songs) }
+        awaitPlaying(songs[0].id)
+        main { player.togglePlayPause(); player.seekTo(8400); player.setMode(PlaybackMode.REPEAT_ONE) }
+        await("library pause") { player.state.value.positionMs == 8400L && player.state.value.status == PlaybackStatus.PAUSED }
+        main {
+            player.charts.update(player.charts.settings.copy(enabled = true, visible = setOf(MusicChart.TOP.source), automatic = false))
+            player.charts.pages[MusicChart.TOP] = com.cleartune.app.charts.ChartPage(
+                chart.map { requireNotNull(it.chart).entry }, updated = System.currentTimeMillis())
+            player.append(chart[0])
+        }
+        await("cannot enqueue unseen music") { player.message.value == "先播放榜单歌曲，再安排下一首" }
+        assertTrue(player.state.value.queue.all { it.chart == null })
+        ui.onNode((hasText("排行榜") or hasText("音乐排行榜")) and hasClickAction()).performClick()
+        ui.onNode(hasText(MusicChart.TOP.title) and hasClickAction()).performClick()
+        await("explicit chart play") { player.state.value.queue.map { it.chart } == chart.map { it.chart } &&
+            player.state.value.status == PlaybackStatus.PLAYING }
+        main { player.togglePlayPause(); player.seekTo(1700) }
+        await("chart pause") { player.state.value.positionMs == 1700L && player.state.value.status == PlaybackStatus.PAUSED }
+        ui.onNode(hasText(chart[0].title) and hasClickAction() and hasAnyAncestor(hasScrollAction())).performClick()
+        await("tapping current chart row rebuilds") { player.state.value.status == PlaybackStatus.PLAYING &&
+            player.state.value.positionMs < 1500 && player.state.value.currentSong?.chart == chart[0].chart }
+        main { player.togglePlayPause(); player.seekTo(1700) }
+        await("pause for navigation") { player.state.value.positionMs == 1700L && player.state.value.status == PlaybackStatus.PAUSED }
+        shell("input keyevent KEYCODE_BACK")
+        ui.onNode(hasText(MusicChart.TOP.title) and hasClickAction()).assertExists()
+        shell("input keyevent KEYCODE_BACK")
+        ui.onNodeWithContentDescription(context.getString(R.string.nav_library), useUnmergedTree = true).performClick()
+        ui.onNode(hasText(context.getString(R.string.songs)) and hasClickAction()).performClick()
+        assertTrue(ui.onAllNodes(hasText("继续收听") and hasClickAction()).fetchSemanticsNodes().isEmpty())
+        assertEquals(chart[0].chart, player.state.value.currentSong?.chart)
+        assertEquals(1700L, player.state.value.positionMs)
+        ui.onNode(hasText(songs[0].title) and hasClickAction() and hasAnyAncestor(hasScrollAction())).performClick()
+        await("song row starts fresh library queue") { player.state.value.queue.all { it.chart == null } &&
+            player.state.value.queue.map { it.id } == songs.map { it.id } && player.state.value.currentIndex == 0 &&
+            player.state.value.positionMs < 3000L &&
+            player.state.value.status == PlaybackStatus.PLAYING }
+        assertEquals(PlaybackMode.REPEAT_ONE, player.state.value.mode)
+        val subset = listOf(songs[0], songs.last())
+        main { player.play(subset) }
+        await("same recording updates following songs") { player.state.value.queue.map { it.id } == subset.map { it.id } }
+        val reordered = chart.reversed()
+        main { player.playChart(reordered, 1, false) }
+        await("chart starts fresh in its new order") { player.state.value.queue.map { it.chart } == reordered.map { it.chart } &&
+            player.state.value.currentIndex == 1 && player.state.value.positionMs < 1500L &&
+            player.state.value.status == PlaybackStatus.PLAYING }
+        var undo: Long? = null
+        main { undo = player.clearQueueUndoable() }
+        await("chart cleared") { player.state.value.queue.isEmpty() }
+        main { player.play(subset, 1) }
+        awaitPlaying(subset[1].id)
+        assertEquals(subset.map { it.id }, player.state.value.queue.map { it.id })
+        main { player.undoQueueMutation(requireNotNull(undo)) }
+        assertEquals(subset.map { it.id }, player.state.value.queue.map { it.id })
+        assertTrue(player.state.value.queue.all { it.chart == null })
     }
 
     @Test fun rapidQueueEditsSeekingAndReturningToLibraryKeepPlaybackConsistent() = connected { _ ->
@@ -376,6 +500,81 @@ class PlaybackAcceptanceTest {
 /** Tests the real service without logging in or changing the user's saved account. */
 class DeferredQueueRestoreTest {
     private lateinit var connection: com.cleartune.core.player.PlayerConnection
+
+    @Test fun externalChartTracksSupportTransportAndSeekingInTheSameQueue() {
+        val instrument = InstrumentationRegistry.getInstrumentation()
+        val server = AcceptanceAudioServer()
+        // Deterministic audio for external chart entries without depending on live providers.
+        val songs = (0..2).map { i ->
+            ChartEntry(MusicChart.TRENDING, "key-$i", "Track $i", "Artist", directId = "audio-$i").direct()!!.externalSong()
+        }
+        fun main(action: () -> Unit) = instrument.runOnMainSync(action)
+        fun checkTrack(index: Int, status: PlaybackStatus = PlaybackStatus.PLAYING, minPosition: Long = 0) {
+            runBlocking { kotlinx.coroutines.withTimeout(15_000) {
+                connection.state.first { it.currentIndex == index && it.status == status && it.positionMs >= minPosition }
+            } }
+            val state = connection.state.value
+            assertEquals(songs.map { it.chart }, state.queue.map { it.chart })
+            assertEquals(songs[index].chart, state.currentSong?.chart)
+        }
+        try {
+            main {
+                connection = com.cleartune.core.player.PlayerConnection(instrument.targetContext)
+                connection.setQueue(songs, 1, songs.associate { it.id to "${server.url}stream/${it.chart!!.sourceId}.wav" })
+            }
+            checkTrack(1)
+            main { connection.next() }
+            checkTrack(2)
+            main { connection.previous() }
+            checkTrack(1)
+            main { connection.togglePlayPause() }
+            checkTrack(1, PlaybackStatus.PAUSED)
+            main { connection.previous() }
+            checkTrack(0, PlaybackStatus.PAUSED)
+            main { connection.playAt(2) }
+            checkTrack(2)
+            main { connection.seekTo(4000) }
+            checkTrack(2, minPosition = 4000)
+        } finally {
+            main { if (::connection.isInitialized) { connection.clear(); connection.release() } }
+            server.close()
+        }
+    }
+
+    @Test fun failedVersionSwitchRestoresOriginalAndLeavesOtherRowsAlone() {
+        val instrument = InstrumentationRegistry.getInstrumentation()
+        val server = AcceptanceAudioServer()
+        val entry = com.cleartune.core.model.ChartEntry(com.cleartune.core.model.MusicChart.TRENDING,
+            "row", "A", "Artist", directId = "external")
+        val original = entry.direct()!!.externalSong()
+        val version = entry.direct()!!.copy(sourceId = "broken").externalSong()
+        val other = entry.direct()!!.copy(sourceId = "other", title = "Other").externalSong()
+        val failed = java.util.concurrent.atomic.AtomicBoolean()
+        fun await(condition: () -> Boolean) = runBlocking { kotlinx.coroutines.withTimeout(15_000) {
+            while (!condition()) kotlinx.coroutines.delay(50)
+        } }
+        try {
+            instrument.runOnMainSync {
+                connection = com.cleartune.core.player.PlayerConnection(instrument.targetContext)
+                connection.setQueue(listOf(original, other), 0,
+                    mapOf(original.id to "${server.url}stream/a.wav", other.id to "${server.url}stream/b.wav"),
+                    positionMs = 1500)
+            }
+            await { connection.state.value.status == PlaybackStatus.PLAYING }
+            instrument.runOnMainSync {
+                assertTrue(connection.replaceVersion(0, original, version, "unsupported-qa://missing/audio", null) { failed.set(true) })
+            }
+            await { failed.get() && connection.state.value.status == PlaybackStatus.PLAYING }
+            val restored = connection.state.value
+            assertEquals(listOf(original.id, other.id), restored.queue.map { it.id })
+            assertEquals(original.chart, restored.currentSong?.chart)
+            assertTrue(restored.positionMs >= 1500)
+        } finally {
+            instrument.runOnMainSync { if (::connection.isInitialized) { connection.clear(); connection.release() } }
+            server.close()
+        }
+    }
+
     @Test fun restoredQueueDoesNotRequestAudioUntilPlayAndKeepsPosition() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val server = AcceptanceAudioServer()
@@ -427,7 +626,7 @@ class DeferredQueueRestoreTest {
     }
 }
 
-private class AcceptanceAudioServer {
+private class AcceptanceAudioServer(withServerQueue: Boolean = false) {
     private val server = ServerSocket(0)
     val url = "http://127.0.0.1:${server.localPort}/"
     @Volatile var online = true
@@ -441,7 +640,8 @@ private class AcceptanceAudioServer {
     private val songs = (0..2).joinToString(",") {
         """{"id":"accept-$it","title":"Acceptance $it","artist":"Test Artist","album":"Test Album","albumId":"test-album","duration":12,"suffix":"wav","size":${audio.size},"track":${it + 1}}"""
     }
-    private val json = """{"subsonic-response":{"status":"ok","version":"1.16.1","type":"test","albumList2":{"album":[]},"artists":{"index":[]},"playlists":{"playlist":[]},"searchResult3":{"song":[$songs]},"starred2":{"song":[]},"genres":{"genre":[]},"musicFolders":{"musicFolder":[]},"playQueue":{"entry":[]}}}""".toByteArray()
+    private val serverQueue = if (withServerQueue) """{"entry":[$songs],"current":"accept-1","position":4200,"changed":"2025-12-01T00:00:00Z"}""" else """{"entry":[]}"""
+    private val json = """{"subsonic-response":{"status":"ok","version":"1.16.1","type":"test","albumList2":{"album":[]},"artists":{"index":[]},"playlists":{"playlist":[]},"searchResult3":{"song":[$songs]},"starred2":{"song":[]},"genres":{"genre":[]},"musicFolders":{"musicFolder":[]},"playQueue":$serverQueue}}""".toByteArray()
     init {
         thread(isDaemon = true) {
             while (!server.isClosed) {

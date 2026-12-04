@@ -19,6 +19,7 @@ android {
 dependencies {
     api(project(":core:model"))
     implementation(project(":core:datastore"))
+    implementation(project(":core:network"))
     implementation(libs.androidx.media3.common)
     implementation(libs.androidx.media3.database)
     implementation(libs.androidx.media3.datasource.okhttp)

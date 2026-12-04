@@ -201,6 +201,9 @@ import com.cleartune.core.model.DownloadState
 import com.cleartune.core.model.Playlist
 import com.cleartune.core.model.ServerProfile
 import com.cleartune.core.model.Song
+import com.cleartune.core.model.queueForActions
+import com.cleartune.core.model.nextSongQueue
+import com.cleartune.core.model.MusicQueue
 import com.cleartune.core.model.RecommendationShelf
 import java.text.Collator
 import java.util.Locale
@@ -262,6 +265,8 @@ internal enum class FavoriteSongSort {
     RECENTLY_ADDED,
 }
 
+internal val LocalNextSongQueue = androidx.compose.runtime.compositionLocalOf<MusicQueue?> { MusicQueue.LIBRARY }
+
 @Composable
 fun ClearTuneApp(
     profile: ServerProfile,
@@ -274,6 +279,10 @@ fun ClearTuneApp(
     onLogout: () -> Unit,
 ) {
     val navController = rememberNavController()
+    val manageCharts = { navController.navigate("chart-settings") { launchSingleTop = true } }
+    val openChart: (com.cleartune.core.model.MusicChart) -> Unit = { board ->
+        navController.navigate("charts/${board.name}") { launchSingleTop = true }
+    }
     var homeEntrancePlayed by rememberSaveable { mutableStateOf(false) }
     val libraryState by viewModel.libraryState.collectAsStateWithLifecycle()
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
@@ -361,7 +370,7 @@ fun ClearTuneApp(
     }
     LaunchedEffect(playerState.currentSong?.id) {
         viewModel.updateRecommendationExclusions(setOfNotNull(playerState.currentSong?.id))
-        playerState.currentSong?.takeUnless(Song::isRadio)?.let(viewModel::loadLyrics)
+        playerState.currentSong?.takeUnless { it.isRadio || it.external }?.let(viewModel::loadLyrics)
     }
 
     Scaffold(
@@ -457,6 +466,7 @@ fun ClearTuneApp(
             }
         },
     ) { padding ->
+        androidx.compose.runtime.CompositionLocalProvider(LocalNextSongQueue provides playerState.currentSong.nextSongQueue) {
         NavHost(
             navController = navController,
             startDestination = "home",
@@ -520,6 +530,7 @@ fun ClearTuneApp(
                         onPlay = playerViewModel::play,
                         recommendations = recommendations,
                         onDiscovery = { navController.navigate("discovery") },
+                        onCharts = { navController.navigate("charts") },
                         onRadio = { navController.navigate("radio") { launchSingleTop = true } },
                         animateEntrance = !homeEntrancePlayed,
                         onEntranceStarted = { homeEntrancePlayed = true },
@@ -715,12 +726,32 @@ fun ClearTuneApp(
             }
             committedBackComposable(navController, "settings") {
                 FullSettingsScreen(
+                    onCharts = manageCharts,
                     profile = profile,
                     viewModel = settingsViewModel,
                     onBack = navController::popBackStack,
                     onEqualizer = { navController.navigate("equalizer") },
                     onLogout = onLogout,
                 )
+            }
+            committedBackComposable(navController, "chart-settings") {
+                ChartManagement(playerViewModel.charts, navController::popBackStack)
+            }
+            committedBackComposable(navController, "charts") {
+                ChartOverview(playerViewModel.charts,
+                    onBack = navController::popBackStack, onManage = manageCharts, onOpen = { board ->
+                        openChart(board)
+                        navController.currentBackStackEntry?.savedStateHandle?.set("playChartOnEntry", true)
+                    },
+                    onPrivate = { navController.navigate("discovery") { popUpTo("charts") { inclusive = true } } })
+            }
+            committedBackComposable(navController, "charts/{board}") { entry ->
+                val board = com.cleartune.core.model.MusicChart.entries.firstOrNull { it.name == entry.arguments?.getString("board") }
+                if (board != null) ChartDetail(board, viewModel, playerViewModel,
+                    onBack = navController::popBackStack, onManage = manageCharts,
+                    playOnEntry = remember(entry) { entry.savedStateHandle.remove<Boolean>("playChartOnEntry") == true },
+                    download = { downloadViewModel.download(listOf(it)) },
+                    share = { shareViewModel.open(it.shareTarget()) })
             }
             committedBackComposable(navController, "my-shares") {
                 MySharesScreen(shareViewModel, viewModel, navController::popBackStack)
@@ -732,6 +763,7 @@ fun ClearTuneApp(
                 ).discovery
                 DiscoveryScreen(
                     shelves = discoveryShelves,
+                    onCharts = { navController.navigate("charts") { popUpTo("discovery") { inclusive = true } } },
                     viewModel = viewModel,
                     onRefresh = viewModel::refreshRecommendations,
                     onPlay = playerViewModel::play,
@@ -767,6 +799,7 @@ fun ClearTuneApp(
                     )
                 } else NowPlayingScreen(
                     keepScreenOnForLyrics = settings.keepScreenOnForLyrics,
+                    onChart = openChart, onManageCharts = manageCharts,
                     state = playerState,
                     playerViewModel = playerViewModel,
                     musicViewModel = viewModel,
@@ -787,6 +820,7 @@ fun ClearTuneApp(
             }
             committedBackComposable(navController, "queue") {
                 QueueScreen(
+                    onChart = openChart, onManageCharts = manageCharts,
                     state = playerState,
                     playerViewModel = playerViewModel,
                     musicViewModel = viewModel,
@@ -836,6 +870,7 @@ fun ClearTuneApp(
                     onRefresh = { playerState.currentSong?.let(viewModel::refreshLyrics) },
                 )
             }
+        }
         }
     }
     ShareCreateSheet(shareViewModel, viewModel, onManage = { shareId ->
@@ -891,6 +926,7 @@ private fun HomeScreen(
     onPlay: (List<Song>, Int) -> Unit,
     recommendations: List<RecommendationShelf>,
     onDiscovery: () -> Unit,
+    onCharts: () -> Unit,
     onRadio: () -> Unit,
     animateEntrance: Boolean,
     onEntranceStarted: () -> Unit,
@@ -923,6 +959,13 @@ private fun HomeScreen(
                     .padding(20.dp),
             )
         }
+        if (recommendationContent.discovery.isEmpty()) {
+            item {
+                FilledTonalButton(onClick = onCharts, modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+                    Text("音乐排行榜")
+                }
+            }
+        }
         if (isLibraryEmpty) {
             item { RadioHomeCard(onRadio, Modifier.fillMaxWidth().padding(horizontal = 20.dp)) }
         }
@@ -944,6 +987,7 @@ private fun HomeScreen(
                             songs = heroSongs,
                             viewModel = viewModel,
                             onDiscovery = onDiscovery,
+                            onCharts = onCharts,
                         )
                     }
                     Spacer(Modifier.height(16.dp))
@@ -984,6 +1028,7 @@ private fun HomeScreen(
 
 @Composable
 private fun DiscoveryHeroCard(
+    onCharts: () -> Unit,
     songs: List<Song>,
     viewModel: MusicViewModel,
     onDiscovery: () -> Unit,
@@ -1031,17 +1076,10 @@ private fun DiscoveryHeroCard(
                 )
                 Spacer(Modifier.height(18.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        stringResource(R.string.go_discover),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    Icon(
-                        Icons.Rounded.ChevronRight,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.primary,
-                    )
+                    Text(stringResource(R.string.go_discover), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
+                    Icon(Icons.Rounded.ChevronRight, contentDescription = null, modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.primary)
+                    TextButton(onClick = onCharts, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("排行榜") }
                 }
             }
             RecommendationCoverMosaic(songs = songs, viewModel = viewModel)
@@ -3081,6 +3119,7 @@ internal fun PlaylistDetailScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DiscoveryScreen(
+    onCharts: () -> Unit,
     shelves: List<RecommendationShelf>,
     viewModel: MusicViewModel,
     onRefresh: () -> Unit,
@@ -3112,6 +3151,7 @@ private fun DiscoveryScreen(
             contentPadding = PaddingValues(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            item { ChartTabs(false, onCharts) }
             item {
                 Text(
                     text = stringResource(R.string.discover_page_subtitle),
@@ -4239,7 +4279,7 @@ internal fun SongActionsMenu(
                     onToggleLike()
                 },
             )
-            DropdownMenuItem(
+            if (LocalNextSongQueue.current == song.queueForActions && song.queueForActions != null) DropdownMenuItem(
                 text = { Text(stringResource(R.string.play_next)) },
                 leadingIcon = { Icon(Icons.Rounded.SkipNext, contentDescription = null) },
                 onClick = {
@@ -4325,7 +4365,7 @@ private fun AddToPlaylistAction(
 }
 
 @Composable
-private fun PlaylistPickerDialog(
+internal fun PlaylistPickerDialog(
     playlists: List<Playlist>,
     viewModel: MusicViewModel,
     onSelect: (String) -> Unit,
@@ -4418,6 +4458,12 @@ internal fun CoverArt(
     requestSize: Int = 192,
     previewSize: Int? = null,
 ) {
+    if (id?.startsWith("ct-art:https://") == true) {
+        AsyncImage(model = id.removePrefix("ct-art:"), contentDescription = description,
+            modifier = modifier.aspectRatio(1f).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop,
+            error = painterResource(clearTuneFallbackCover(fallbackSeed)))
+        return
+    }
     val displayableId = id.displayableArtworkId()
     val context = LocalPlatformContext.current
     val account = viewModel.artworkAccountKey
@@ -4540,6 +4586,7 @@ internal fun Song.displayArtistName(): String? = artistName.knownMetadataOrNull(
 internal fun Song.displayAlbumName(): String? = albumName.knownMetadataOrNull()
 
 internal fun Song.displayCoverArtId(): String? {
+    if (external) return chart?.artwork?.let { "ct-art:$it" }
     val hasUnknownMetadata = displayAlbumName() == null || displayArtistName() == null
     return coverArtId.takeUnless { hasUnknownMetadata }.displayableArtworkId()
 }

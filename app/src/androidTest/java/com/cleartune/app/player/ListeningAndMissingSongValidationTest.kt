@@ -18,6 +18,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ListeningAndMissingSongValidationTest {
+    @Test fun manualLoginImportsServerQueueOnceAndChartSwitchCannotResurrectIt() = runBlocking {
+        Fixture(userInitiatedLogin = true).use { f ->
+            val imported = requireNotNull(f.player.newerServerQueue())
+            assertEquals(listOf("cloud-first", "cloud-next"), imported.songs.map { it.id })
+            assertEquals(1, imported.currentIndex)
+            assertEquals(4200L, imported.positionMs)
+            f.player.discardLibraryQueue()
+            assertNull(f.player.newerServerQueue())
+            assertEquals(1, f.requests.count { it.path!!.contains("getPlayQueue") })
+        }
+        Fixture().use { f ->
+            assertNull(f.player.newerServerQueue())
+            assertTrue(f.requests.isEmpty())
+        }
+        Fixture(userInitiatedLogin = true).use { f ->
+            f.player.discardLibraryQueue()
+            assertNull(f.player.newerServerQueue())
+            assertTrue(f.requests.isEmpty())
+        }
+    }
+
     @Test fun radioDoesNotReplaceSavedMusicQueueOrSendStationIdsToServerQueue() = runBlocking {
         Fixture().use { f ->
             val song = Song("live", "月光")
@@ -85,7 +106,7 @@ class ListeningAndMissingSongValidationTest {
         }
     }
 
-    private class Fixture : AutoCloseable {
+    private class Fixture(userInitiatedLogin: Boolean = false) : AutoCloseable {
         private val context = InstrumentationRegistry.getInstrumentation().targetContext
         private val server = ServerSocket(0)
         private val url = "http://127.0.0.1:${server.localPort}/"
@@ -93,7 +114,7 @@ class ListeningAndMissingSongValidationTest {
         private val key = accountStorageKey(url, user)
         val db = DatabaseFactory.create(context, key)
         private val session = AccountSession(ServerCredentials(url, user, "test", true),
-            ServerProfile(url, user, "test", "1", "1.16.1", true), "test", db)
+            ServerProfile(url, user, "test", "1", "1.16.1", true), "test", db, userInitiatedLogin)
         val music = MusicRepository(session, OpenSubsonicApiFactory())
         val player = PlaybackRepository(context, session, OpenSubsonicApiFactory(), AppPreferences(context))
         val requests = CopyOnWriteArrayList<Uri>()
@@ -112,6 +133,7 @@ class ListeningAndMissingSongValidationTest {
                     val isScrobble = uri.path!!.contains("scrobble")
                     val status = if (id == "broken") 404 else if (isScrobble && failScrobble) 503 else 200
                     val payload = when {
+                        uri.path!!.contains("getPlayQueue") -> """{"status":"ok","version":"1.16.1","playQueue":{"current":"cloud-next","position":4200,"changed":"2025-12-01T00:00:00Z","entry":[{"id":"cloud-first","title":"First"},{"id":"cloud-next","title":"Next"}]}}"""
                         isScrobble -> """{"status":"ok","version":"1.16.1"}"""
                         uri.path!!.contains("search3") -> """{"status":"ok","version":"1.16.1","searchResult3":{"song":[{"id":"new","title":"月光"}]}}"""
                         id == "missing" -> """{"status":"failed","version":"1.16.1","error":{"code":70,"message":"Not found"}}"""

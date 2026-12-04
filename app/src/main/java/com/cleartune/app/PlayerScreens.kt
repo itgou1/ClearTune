@@ -145,6 +145,7 @@ import com.cleartune.app.library.MusicViewModel
 import com.cleartune.app.library.LyricsUiState
 import com.cleartune.app.player.PlayerViewModel
 import com.cleartune.core.model.PlaybackMode
+import com.cleartune.core.model.musicQueue
 import com.cleartune.core.player.PlaybackStatus
 import com.cleartune.core.player.PlayerUiState
 import kotlinx.coroutines.launch
@@ -277,11 +278,14 @@ internal fun NowPlayingScreen(
     onArtist: (String) -> Unit = {},
     downloadState: DownloadState? = null,
     keepScreenOnForLyrics: Boolean = true,
+    onChart: (com.cleartune.core.model.MusicChart) -> Unit = {},
+    onManageCharts: () -> Unit = {},
 ) {
     val musicTagActions = com.cleartune.app.metadata.LocalMusicTagActions.current
     val song = state.currentSong
     val displayCoverArtId = song?.displayCoverArtId()
-    var showLyrics by remember { mutableStateOf(false) }
+    var pickSource by remember(song?.id) { mutableStateOf(false) }
+    var showLyrics by remember(song?.external) { mutableStateOf(false) }
     LyricsKeepScreenOn(keepScreenOnForLyrics && showLyrics && song != null && state.status == PlaybackStatus.PLAYING)
     LaunchedEffect(showLyrics, song?.id) {
         if (showLyrics) song?.let(musicViewModel::loadLyrics)
@@ -368,7 +372,7 @@ internal fun NowPlayingScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .clickable { showLyrics = !showLyrics },
+                        .clickable(enabled = !song.external) { showLyrics = !showLyrics },
                     contentAlignment = Alignment.Center,
                 ) {
                     val heroState = PlayerHeroState(
@@ -435,7 +439,7 @@ internal fun NowPlayingScreen(
                 Spacer(Modifier.height(10.dp))
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     AnimatedContent(
-                        targetState = PlayerMetadataState(song.id, song.title, song.displayArtistName()),
+                        targetState = PlayerMetadataState(song.id, song.title, listOfNotNull(song.displayArtistName(), song.chart?.source?.label).joinToString(" · ").ifBlank { null }),
                         modifier = Modifier.weight(1f),
                         transitionSpec = {
                             fadeIn(tween(durationMillis = 360, delayMillis = 110)) togetherWith
@@ -466,11 +470,11 @@ internal fun NowPlayingScreen(
                             }
                         }
                     }
-                    IconButton(onClick = { onFavorite(song, !isFavorite) }) {
+                    IconButton(enabled = !song.external, onClick = { onFavorite(song, !isFavorite) }) {
                         Icon(
                             if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                             contentDescription = stringResource(if (isFavorite) R.string.unlike_song else R.string.like_song),
-                            tint = if (isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = if (song.external) MaterialTheme.colorScheme.onSurface.copy(alpha = .32f) else if (isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
@@ -540,6 +544,7 @@ internal fun NowPlayingScreen(
                 ) {
                     PlayerSecondaryButton(
                         selected = showLyrics,
+                        enabled = !song.external,
                         onClick = { showLyrics = !showLyrics },
                     ) {
                         Icon(Icons.Rounded.Lyrics, contentDescription = stringResource(R.string.lyrics))
@@ -582,6 +587,12 @@ internal fun NowPlayingScreen(
             },
         )
     }
+    val entry = song?.chart?.entry
+    if (pickSource && entry != null) {
+        ChartPicker(entry, song, playerViewModel.charts, library.songs, onManageCharts, { pickSource = false }) {
+            playerViewModel.switchVersion(state.currentIndex, song, it)
+        }
+    }
     if (showMoreActions && song != null) {
         ModalBottomSheet(
             onDismissRequest = { showMoreActions = false },
@@ -594,65 +605,74 @@ internal fun NowPlayingScreen(
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
             )
-            ListItem(
-                headlineContent = { Text(stringResource(R.string.add_to_playlist)) },
-                leadingContent = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null) },
-                modifier = Modifier.clickable {
-                    showMoreActions = false
-                    musicViewModel.resetPlaylistSongAddState()
-                    musicViewModel.refreshPlaylists()
-                    playlistSong = song
-                },
-            )
-            ListItem(
-                headlineContent = { Text("查看专辑", color = MaterialTheme.colorScheme.onSurface.copy(
-                    alpha = if (song.albumId.isNullOrBlank()) 0.38f else 1f,
-                )) },
-                supportingContent = { Text(if (song.albumId.isNullOrBlank()) "暂无可访问的专辑信息"
-                    else song.displayAlbumName() ?: "查看所属专辑") },
-                leadingContent = { Icon(Icons.Rounded.Album, contentDescription = null) },
-                modifier = Modifier.clickable(enabled = !song.albumId.isNullOrBlank()) {
-                    song.albumId?.let { showMoreActions = false; onAlbum(it) }
-                },
-            )
-            ListItem(
-                headlineContent = { Text("查看歌手", color = MaterialTheme.colorScheme.onSurface.copy(
-                    alpha = if (song.artistId.isNullOrBlank()) 0.38f else 1f,
-                )) },
-                supportingContent = { Text(if (song.artistId.isNullOrBlank()) "暂无可访问的歌手信息"
-                    else song.displayArtistName() ?: "查看所属歌手") },
-                leadingContent = { Icon(Icons.Rounded.Person, contentDescription = null) },
-                modifier = Modifier.clickable(enabled = !song.artistId.isNullOrBlank()) {
-                    song.artistId?.let { showMoreActions = false; onArtist(it) }
-                },
-            )
-            ListItem(
-                headlineContent = { Text(when (downloadState) {
-                    DownloadState.COMPLETED -> "已下载"
-                    DownloadState.DOWNLOADING -> "下载中"
-                    DownloadState.QUEUED -> "等待下载"
-                    DownloadState.PAUSED -> "继续下载"
-                    DownloadState.FAILED -> "重试下载"
-                    null -> "下载歌曲"
-                }) },
-                leadingContent = { Icon(Icons.Rounded.Download, contentDescription = null) },
-                modifier = Modifier.clickable(enabled = downloadState !in setOf(
-                    DownloadState.COMPLETED, DownloadState.DOWNLOADING, DownloadState.QUEUED,
-                )) {
-                    onDownload(song)
-                    showMoreActions = false
-                },
-            )
-            ListItem(
-                headlineContent = { Text("分享歌曲") },
-                leadingContent = { Icon(Icons.Rounded.Share, contentDescription = null) },
-                modifier = Modifier.clickable { showMoreActions = false; onShare(song) },
-            )
-            ListItem(
-                headlineContent = { Text("音乐标签") },
-                leadingContent = { Icon(Icons.AutoMirrored.Rounded.Label, contentDescription = null) },
-                modifier = Modifier.clickable { showMoreActions = false; musicTagActions.open(song) },
-            )
+            if (entry != null) {
+                ChartAction("切换音源", { showMoreActions = false }) { pickSource = true }
+                ChartAction("查看榜单 · ${entry.board.label}", { showMoreActions = false }) { onChart(entry.board) }
+                ChartAttribution(song)
+            }
+            if (!song.external) {
+                ListItem(
+                    headlineContent = { Text(stringResource(R.string.add_to_playlist)) },
+                    leadingContent = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null) },
+                    modifier = Modifier.clickable {
+                        showMoreActions = false
+                        musicViewModel.resetPlaylistSongAddState()
+                        musicViewModel.refreshPlaylists()
+                        playlistSong = song
+                    },
+                )
+                ListItem(
+                    headlineContent = { Text("查看专辑", color = MaterialTheme.colorScheme.onSurface.copy(
+                        alpha = if (song.albumId.isNullOrBlank()) 0.38f else 1f,
+                    )) },
+                    supportingContent = { Text(if (song.albumId.isNullOrBlank()) "暂无可访问的专辑信息"
+                        else song.displayAlbumName() ?: "查看所属专辑") },
+                    leadingContent = { Icon(Icons.Rounded.Album, contentDescription = null) },
+                    modifier = Modifier.clickable(enabled = !song.albumId.isNullOrBlank()) {
+                        song.albumId?.let { showMoreActions = false; onAlbum(it) }
+                    },
+                )
+                ListItem(
+                    headlineContent = { Text("查看歌手", color = MaterialTheme.colorScheme.onSurface.copy(
+                        alpha = if (song.artistId.isNullOrBlank()) 0.38f else 1f,
+                    )) },
+                    supportingContent = { Text(if (song.artistId.isNullOrBlank()) "暂无可访问的歌手信息"
+                        else song.displayArtistName() ?: "查看所属歌手") },
+                    leadingContent = { Icon(Icons.Rounded.Person, contentDescription = null) },
+                    modifier = Modifier.clickable(enabled = !song.artistId.isNullOrBlank()) {
+                        song.artistId?.let { showMoreActions = false; onArtist(it) }
+                    },
+                )
+                ListItem(
+                    headlineContent = { Text(when (downloadState) {
+                        DownloadState.COMPLETED -> "已下载"
+                        DownloadState.DOWNLOADING -> "下载中"
+                        DownloadState.QUEUED -> "等待下载"
+                        DownloadState.PAUSED -> "继续下载"
+                        DownloadState.FAILED -> "重试下载"
+                        null -> "下载歌曲"
+                    }) },
+                    leadingContent = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                    modifier = Modifier.clickable(enabled = downloadState !in setOf(
+                        DownloadState.COMPLETED, DownloadState.DOWNLOADING, DownloadState.QUEUED,
+                    )) {
+                        onDownload(song)
+                        showMoreActions = false
+                    },
+                )
+                ListItem(
+                    headlineContent = { Text("分享歌曲") },
+                    leadingContent = { Icon(Icons.Rounded.Share, contentDescription = null) },
+                    modifier = Modifier.clickable { showMoreActions = false; onShare(song) },
+                )
+                ListItem(
+                    headlineContent = { Text("音乐标签") },
+                    leadingContent = { Icon(Icons.AutoMirrored.Rounded.Label, contentDescription = null) },
+                    modifier = Modifier.clickable { showMoreActions = false; musicTagActions.open(song) },
+                )
+            } else {
+                Text("喜欢和添加到歌单仅适用于私人曲库版本", Modifier.padding(18.dp))
+            }
             ListItem(
                 headlineContent = { Text(stringResource(R.string.song_details)) },
                 leadingContent = { Icon(Icons.Rounded.Info, contentDescription = null) },
@@ -681,6 +701,7 @@ internal fun NowPlayingScreen(
 
 @Composable
 private fun PlayerSecondaryButton(
+    enabled: Boolean = true,
     selected: Boolean = false,
     onClick: () -> Unit,
     content: @Composable () -> Unit,
@@ -688,6 +709,7 @@ private fun PlayerSecondaryButton(
     FilledTonalIconButton(
         onClick = onClick,
         modifier = Modifier.size(52.dp),
+        enabled = enabled,
         colors = IconButtonDefaults.filledTonalIconButtonColors(
             containerColor = if (selected) {
                 MaterialTheme.colorScheme.primaryContainer
@@ -1107,6 +1129,8 @@ internal fun LyricsScreen(
 private fun QueueSongActions(
     song: Song,
     isCurrent: Boolean,
+    onSource: () -> Unit,
+    onChart: (com.cleartune.core.model.MusicChart) -> Unit,
     onPlayNext: () -> Unit,
     onAddToPlaylist: () -> Unit,
     onToggleLike: () -> Unit,
@@ -1125,12 +1149,16 @@ private fun QueueSongActions(
                 leadingIcon = { Icon(Icons.Rounded.SkipNext, contentDescription = null) },
                 onClick = { expanded = false; onPlayNext() },
             )
-            DropdownMenuItem(
+            song.chart?.let { tag ->
+                DropdownMenuItem(text = { Text("切换音源") }, onClick = { expanded = false; onSource() })
+                DropdownMenuItem(text = { Text("查看榜单") }, onClick = { expanded = false; onChart(tag.entry.board) })
+            }
+            if (!song.external) DropdownMenuItem(
                 text = { Text(stringResource(R.string.add_to_playlist)) },
                 leadingIcon = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null) },
                 onClick = { expanded = false; onAddToPlaylist() },
             )
-            DropdownMenuItem(
+            if (!song.external) DropdownMenuItem(
                 text = { Text(stringResource(if (song.starredAt != null) R.string.unlike_song else R.string.like_song)) },
                 leadingIcon = { Icon(if (song.starredAt != null) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                     contentDescription = null) },
@@ -1161,11 +1189,22 @@ internal fun QueueScreen(
     onOpenPlayer: () -> Unit,
     onTogglePlayback: () -> Unit,
     onBrowseLibrary: () -> Unit,
+    onChart: (com.cleartune.core.model.MusicChart) -> Unit = {},
+    onManageCharts: () -> Unit = {},
 ) {
+    val activeQueue = state.currentSong?.musicQueue
     val library by musicViewModel.libraryState.collectAsStateWithLifecycle()
     val playlistSubmission by musicViewModel.playlistSongAddState.collectAsStateWithLifecycle()
     var playlistSong by remember { mutableStateOf<Song?>(null) }
     var detailsSong by remember { mutableStateOf<Song?>(null) }
+    var versionTarget by remember { mutableStateOf<Pair<Int, Song>?>(null) }
+    versionTarget?.let { (index, target) ->
+        target.chart?.let { tag ->
+            ChartPicker(tag.entry, target, playerViewModel.charts, library.songs, onManageCharts, { versionTarget = null }) {
+                playerViewModel.switchVersion(index, target, it)
+            }
+        }
+    }
     LaunchedEffect(playlistSong, playlistSubmission.completed) {
         if (playlistSong != null && playlistSubmission.completed) {
             playlistSong = null
@@ -1191,11 +1230,20 @@ internal fun QueueScreen(
         }
     }
     val listState = rememberLazyListState()
-    var hasPositionedQueue by rememberSaveable { mutableStateOf(false) }
+    var hasPositionedQueue by rememberSaveable(activeQueue) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
     val snackbarHostState = remember { SnackbarHostState() }
-    val latestQueue by rememberUpdatedState(state.queue)
+    val rowKeys = remember(state.queue) {
+        val occurrences = mutableMapOf<String, Int>()
+        state.queue.map { song ->
+            val key = song.chart?.let { "${song.id.length}:${song.id}:${it.entry.identity}" } ?: "${song.id.length}:${song.id}"
+            val occurrence = occurrences.getOrDefault(key, 0)
+            occurrences[key] = occurrence + 1
+            "$occurrence:$key"
+        }
+    }
+    val latestKeys by rememberUpdatedState(rowKeys)
     var draggedItemIndex by remember { mutableStateOf<Int?>(null) }
     var draggedItemOffset by remember { mutableFloatStateOf(0f) }
     var showMenu by remember { mutableStateOf(false) }
@@ -1207,7 +1255,7 @@ internal fun QueueScreen(
     val undoLabel = stringResource(R.string.undo_action)
 
     val hasQueue = state.queue.isNotEmpty()
-    LaunchedEffect(hasQueue) {
+    LaunchedEffect(hasQueue, activeQueue) {
         if (hasQueue && !hasPositionedQueue) {
             hasPositionedQueue = true
             if (state.currentIndex in state.queue.indices) {
@@ -1301,7 +1349,7 @@ internal fun QueueScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        stringResource(R.string.queue_section),
+                        state.currentSong?.chart?.entry?.board?.label ?: stringResource(R.string.queue_section),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Medium,
                     )
@@ -1325,7 +1373,7 @@ internal fun QueueScreen(
                         bottom = 24.dp,
                     ),
                 ) {
-                    itemsIndexed(state.queue, key = { _, song -> song.id }) { index, song ->
+                    itemsIndexed(state.queue, key = { index, _ -> rowKeys[index] }) { index, song ->
                         val isCurrent = index == state.currentIndex
                         val isDragging = draggedItemIndex == index
                         val dismissState = rememberSwipeToDismissBoxState()
@@ -1428,9 +1476,11 @@ internal fun QueueScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
-                                    val actionSong = library.songs.firstOrNull { it.id == song.id } ?: song
+                                    val actionSong = if (song.external) song else library.songs.firstOrNull { it.id == song.id }?.copy(chart = song.chart) ?: song
                                     QueueSongActions(
                                         song = actionSong,
+                                        onSource = { versionTarget = index to song },
+                                        onChart = onChart,
                                         isCurrent = isCurrent,
                                         onPlayNext = { playerViewModel.playNext(actionSong) },
                                         onAddToPlaylist = {
@@ -1441,7 +1491,7 @@ internal fun QueueScreen(
                                         onToggleLike = { musicViewModel.setSongFavorite(actionSong, actionSong.starredAt == null) },
                                         onDetails = { detailsSong = actionSong },
                                         onRemove = {
-                                            val currentIndex = latestQueue.indexOfFirst { it.id == song.id }
+                                            val currentIndex = latestKeys.indexOf(rowKeys[index])
                                             if (currentIndex >= 0) {
                                                 val undoToken = playerViewModel.removeUndoable(currentIndex)
                                                 if (undoToken != null) {
@@ -1464,10 +1514,11 @@ internal fun QueueScreen(
                                         onClick = {},
                                         modifier = Modifier
                                             .size(40.dp)
-                                            .pointerInput(song.id) {
+                                            .pointerInput(rowKeys[index]) {
+                                                val rowKey = rowKeys[index]
                                                 detectDragGesturesAfterLongPress(
                                                     onDragStart = {
-                                                        val currentIndex = latestQueue.indexOfFirst { it.id == song.id }
+                                                        val currentIndex = latestKeys.indexOf(rowKey)
                                                         if (currentIndex >= 0) {
                                                             draggedItemIndex = currentIndex
                                                             draggedItemOffset = 0f
@@ -1706,7 +1757,7 @@ private fun PlaybackMode.queueLabel(): String = stringResource(when (this) {
 private fun queueSongSubtitle(song: com.cleartune.core.model.Song): String {
     val artist = song.displayArtistName()
     val duration = song.durationSeconds.takeIf { it > 0 }?.let { formatTime(it * 1_000) }
-    return listOfNotNull(artist, duration).joinToString(" · ")
+    return listOfNotNull(artist, song.chart?.source?.label, duration).joinToString(" · ")
 }
 
 @Composable

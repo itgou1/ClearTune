@@ -39,6 +39,19 @@ class SongActionsConsistencyUiTest {
     @Test fun artistMenuTargetsSelectedSong() = checkScreen("artist")
     @Test fun playlistMenuTargetsSelectedSong() = checkScreen("playlist")
 
+    @Test fun libraryMenuDoesNotOfferNextWhenListeningToCharts() = withModel { model ->
+        ui.setContent {
+            CompositionLocalProvider(LocalNextSongQueue provides com.cleartune.core.model.MusicQueue.CHART) {
+                ClearTuneTheme {
+                    SongActionsMenu(songs.first(), emptyList(), model, {}, {}, {}, {}, {})
+                }
+            }
+        }
+        ui.onNodeWithContentDescription(context.getString(R.string.more_actions)).performClick()
+        ui.onNodeWithText(context.getString(R.string.play_next)).assertDoesNotExist()
+        ui.onNodeWithText(context.getString(R.string.add_to_playlist)).assertIsDisplayed()
+    }
+
     @Test fun playlistSortAppliesToPlaybackAndRemovalAndSurvivesPageReentry() = withModel { model ->
         val id = "sort-${UUID.randomUUID()}"
         var visible by mutableStateOf(true)
@@ -107,7 +120,8 @@ class SongActionsConsistencyUiTest {
         }
         ui.setContent {
             ClearTuneTheme {
-                CompositionLocalProvider(LocalMusicTagActions provides MusicTagActions(open = { tags += it.id })) {
+                CompositionLocalProvider(
+                    LocalMusicTagActions provides MusicTagActions(open = { tags += it.id })) {
                     when (screen) {
                         "search" -> SearchScreen(
                             state = SearchUiState(query = "fixture", results = SearchResults(emptyList(), emptyList(), songs)),

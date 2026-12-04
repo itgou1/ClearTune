@@ -17,7 +17,6 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.FlowPreview
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.debounce
@@ -26,20 +25,15 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancelChildren
-
-internal enum class SelectedSongAction { START, KEEP, RESUME }
-
-internal fun selectedSongAction(currentId: String?, status: PlaybackStatus, selectedId: String): SelectedSongAction {
-    if (currentId != selectedId) return SelectedSongAction.START
-    return when (status) {
-        PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING, PlaybackStatus.READY -> SelectedSongAction.KEEP
-        PlaybackStatus.PAUSED -> SelectedSongAction.RESUME
-        else -> SelectedSongAction.START
-    }
-}
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import com.cleartune.core.model.MusicQueue
+import com.cleartune.core.model.allowsServerQueue
+import com.cleartune.core.model.musicQueue
+import com.cleartune.core.model.queueForActions
+import com.cleartune.core.model.nextSongQueue
 
 @OptIn(FlowPreview::class)
 @HiltViewModel
@@ -49,15 +43,14 @@ class PlayerViewModel @Inject constructor(
     private val preferences: PlaybackPreferences,
 ) : ViewModel() {
     private val connection = PlayerConnection(context)
-    val state: StateFlow<PlayerUiState> = connection.state.stateIn(
-        viewModelScope,
-        SharingStarted.Eagerly,
-        PlayerUiState(),
-    )
-
+    val charts = com.cleartune.app.charts.ChartController(repository.charts, viewModelScope)
+    val state = connection.state
+    private val queueMutex = Mutex()
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
     private var restored = false
+    // A newly connected, empty Media3 timeline is not an instruction to delete a saved queue.
+    private var lastMusicSource: MusicQueue? = null
     private var submittedSongId: String? = null
     private val _radioState = MutableStateFlow(RadioUiState())
     val radioState = _radioState.asStateFlow()
@@ -111,6 +104,10 @@ class PlayerViewModel @Inject constructor(
                 .collectLatest { (songId, failed) ->
                     if (!failed) return@collectLatest
                     val snapshot = state.value
+                    if (snapshot.currentSong?.external == true) {
+                        _message.value = "在线音源不可用，请在更多菜单中切换音源"
+                        return@collectLatest
+                    }
                     val local = snapshot.sourceUri?.takeIf { it.startsWith("content:") || it.startsWith("file:") }
                     if (local != null && songId != null && !songId.startsWith("device:") && repository.rejectLocalSource(local)) {
                         val urls = repository.urls(snapshot.queue)
@@ -128,10 +125,13 @@ class PlayerViewModel @Inject constructor(
                 }
         }
         viewModelScope.launch {
-            val mode = preferences.mode.first()
-            connection.setMode(mode)
             state.filter { it.connected }.first()
-            if (!connection.hasActiveQueue()) {
+            repository.discardLegacyQueues()
+            if (playRequest == 0L && state.value.currentSong?.musicQueue != MusicQueue.CHART) {
+                val mode = preferences.mode.first()
+                if (playRequest == 0L) connection.setMode(mode)
+            }
+            if (playRequest == 0L && !connection.hasActiveQueue()) {
                 repository.restoreQueue()?.let { restoredQueue ->
                     repository.urls(restoredQueue.songs)?.let { urls ->
                         if (playRequest != 0L) return@let
@@ -163,16 +163,26 @@ class PlayerViewModel @Inject constructor(
         }
         viewModelScope.launch {
             state.map { snapshot ->
-                Triple(snapshot.queue.map(Song::id), snapshot.currentIndex, snapshot.status)
+                snapshot.queue.firstOrNull()?.let { song ->
+                    lastMusicSource = song.takeUnless { it.isRadio || it.id.startsWith("device:") }?.musicQueue
+                }
+                Triple(snapshot.queue.map { it.id to it.chart?.entry?.identity }, snapshot.currentIndex, snapshot.status)
             }.distinctUntilChanged().debounce(750).collect {
                 if (restored) {
-                    repository.persistQueue(state.value)
-                    repository.saveServerQueue(state.value)
+                    val snapshot = queueMutex.withLock {
+                        val latest = state.value
+                        if (!latest.connected) return@collect
+                        if (latest.queue.isEmpty() && lastMusicSource != MusicQueue.LIBRARY) return@collect
+                        if (!latest.queue.allowsServerQueue()) return@collect
+                        repository.persistQueue(latest)
+                        latest
+                    }
+                    repository.saveServerQueue(snapshot)
                 }
             }
         }
         viewModelScope.launch {
-            state.filter { snapshot -> snapshot.connected && snapshot.queue.isNotEmpty() }
+            state.filter { snapshot -> snapshot.connected && snapshot.currentSong?.queueForActions == MusicQueue.LIBRARY }
                 .map { snapshot ->
                     LocalPlaybackCheckpoint(
                         songId = snapshot.currentSong?.id,
@@ -182,7 +192,7 @@ class PlayerViewModel @Inject constructor(
                 }
                 .distinctUntilChanged()
                 .collect {
-                    if (restored) repository.persistQueue(state.value)
+                    if (restored) queueMutex.withLock { repository.persistQueue(state.value) }
                 }
         }
         viewModelScope.launch {
@@ -194,7 +204,7 @@ class PlayerViewModel @Inject constructor(
                     submittedSongId = null
                     started = false
                 }
-                if (songId != null && !songId.startsWith("device:") && status == PlaybackStatus.PLAYING && !started && state.value.currentSong?.isRadio != true) {
+                if (songId != null && !songId.startsWith("device:") && status == PlaybackStatus.PLAYING && !started && state.value.currentSong?.isRadio != true && !songId.startsWith("ct-chart:")) {
                     started = true
                     viewModelScope.launch { repository.recordStarted(songId) }
                     viewModelScope.launch {
@@ -208,7 +218,7 @@ class PlayerViewModel @Inject constructor(
         viewModelScope.launch {
             state.collect { snapshot ->
                 val song = snapshot.currentSong ?: return@collect
-                if (song.isRadio || song.id.startsWith("device:")) return@collect
+                if (song.external || song.isRadio || song.id.startsWith("device:")) return@collect
                 val threshold = minOf(240_000L, (snapshot.durationMs / 2).coerceAtLeast(30_000L))
                 if (snapshot.positionMs >= threshold && submittedSongId != song.id) {
                     submittedSongId = song.id
@@ -219,10 +229,17 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    fun play(songs: List<Song>, startIndex: Int = 0) {
-        val selected = songs.getOrNull(startIndex) ?: return
+    fun play(songs: List<Song>, startIndex: Int = 0) = startQueue(songs, startIndex, null)
+
+    fun playChart(songs: List<Song>, startIndex: Int, shuffle: Boolean) {
+        if (songs.any { it.musicQueue != MusicQueue.CHART }) return
+        startQueue(songs, startIndex, if (shuffle) PlaybackMode.SHUFFLE else PlaybackMode.SEQUENTIAL)
+    }
+
+    private fun startQueue(songs: List<Song>, index: Int, chartMode: PlaybackMode?) {
+        val selected = songs.getOrNull(index) ?: return
+        if (songs.any { it.musicQueue != selected.musicQueue }) return
         val request = ++playRequest
-        if (continueCurrentSongIfSelected(selected.id)) return
         viewModelScope.launch {
             val urls = repository.urls(songs)
             if (request != playRequest) return@launch
@@ -230,63 +247,78 @@ class PlayerViewModel @Inject constructor(
                 _message.value = "无法获取播放地址，请重新登录"
                 return@launch
             }
-            // URL resolution is asynchronous: another tap may have started this song meanwhile.
-            if (continueCurrentSongIfSelected(selected.id)) return@launch
-            connection.setQueue(songs, startIndex, urls.streams, urls.artwork)
-        }
-    }
-
-    private fun continueCurrentSongIfSelected(songId: String): Boolean {
-        val snapshot = state.value
-        return when (selectedSongAction(snapshot.currentSong?.id, snapshot.status, songId)) {
-            SelectedSongAction.KEEP -> true
-            SelectedSongAction.RESUME -> {
-                connection.togglePlayPause()
-                true
+            queueMutex.withLock {
+                val mode = chartMode ?: preferences.mode.first()
+                if (request != playRequest || !repository.isSessionActive()) return@withLock
+                if (selected.musicQueue == MusicQueue.CHART) repository.discardLibraryQueue()
+                if (request != playRequest || !repository.isSessionActive()) return@withLock
+                connection.setMode(mode)
+                connection.setQueue(songs, index, urls.streams, urls.artwork)
             }
-            SelectedSongAction.START -> false
         }
     }
 
-    fun playNext(song: Song) {
-        if (state.value.currentSong?.isRadio == true) {
-            play(listOf(song))
-            return
-        }
-        viewModelScope.launch {
+    fun playNext(song: Song) = enqueue(song, append = false)
+    fun append(song: Song) = enqueue(song, append = true)
+
+    private fun enqueue(song: Song, append: Boolean) {
+        viewModelScope.launch { queueMutex.withLock {
+            if (!repository.isSessionActive()) return@withLock
             val snapshot = state.value
-            val existingIndex = snapshot.queue.indexOfFirst { it.id == song.id }
-            if (existingIndex == snapshot.currentIndex && existingIndex >= 0) {
-                _message.value = "《${song.title}》正在播放"
-                return@launch
+            val current = snapshot.currentSong
+            val target = song.musicQueue
+            if (current.nextSongQueue != target) {
+                _message.value = if (target == MusicQueue.CHART) "先播放榜单歌曲，再安排下一首" else "先播放曲库歌曲，再安排下一首"
+                return@withLock
             }
-            if (existingIndex >= 0) {
-                connection.playNext(song)
-                _message.value = if (existingIndex == snapshot.currentIndex + 1) {
-                    "《${song.title}》已经是下一首"
-                } else {
-                    "《${song.title}》将在下一首播放"
+            if (current?.isRadio == true || snapshot.queue.isEmpty()) {
+                play(listOf(song))
+                return@withLock
+            }
+            val index = snapshot.queue.indexOfFirst { it.id == song.id }
+            if (!append && index >= 0) {
+                if (index == snapshot.currentIndex) _message.value = "《${song.title}》正在播放"
+                else {
+                    connection.playNext(song)
+                    _message.value = if (index == snapshot.currentIndex + 1) "《${song.title}》已经是下一首"
+                        else "《${song.title}》将在下一首播放"
                 }
-                return@launch
+                return@withLock
             }
+            val request = playRequest
             val urls = repository.urls(listOf(song))
-            val streamUrl = urls?.streams?.get(song.id)
-            if (urls == null || streamUrl == null) {
+            if (request != playRequest || state.value.currentSong?.queueForActions != target) return@withLock
+            val stream = urls?.streams?.get(song.id)
+            if (urls == null || stream == null) {
                 _message.value = "无法获取播放地址，请重新登录"
+                return@withLock
+            }
+            connection.playNext(song, stream, urls.artwork[song.id], append)
+            _message.value = if (append) "已加入播放队列" else "《${song.title}》将在下一首播放"
+        } }
+    }
+
+    fun switchVersion(index: Int, original: Song, version: Song) {
+        val snapshot = state.value
+        val target = version.chart ?: return
+        if (snapshot.queue.getOrNull(index) != original || original.chart?.entry?.identity != target.entry.identity) return
+        if (original.chart == target) return
+        val request = ++playRequest
+        viewModelScope.launch {
+            val urls = repository.urls(listOf(version))
+            val stream = urls?.streams?.get(version.id)
+            if (urls == null || stream == null || !charts.available(target)) {
+                if (request == playRequest) _message.value = "音源暂不可用，已保留原版本"
                 return@launch
             }
-            if (state.value.queue.isEmpty()) {
-                connection.setQueue(
-                    songs = listOf(song),
-                    startIndex = 0,
-                    streamUrls = urls.streams,
-                    artworkUrls = urls.artwork,
-                )
-                _message.value = "已开始播放《${song.title}》"
-            } else {
-                connection.playNext(song, streamUrl, urls.artwork[song.id])
-                _message.value = "《${song.title}》将在下一首播放"
-            }
+            val latest = state.value
+            if (request != playRequest || !repository.isSessionActive() || latest.queue.getOrNull(index) != original) return@launch
+            if (connection.replaceVersion(index, original, version, stream, urls.artwork[version.id]) {
+                if (repository.isSessionActive()) {
+                    charts.choose(original)
+                    _message.value = "新音源播放失败，已恢复原版本"
+                }
+            }) charts.choose(version)
         }
     }
 
@@ -310,7 +342,7 @@ class PlayerViewModel @Inject constructor(
 
     fun persistNow() {
         if (!restored || state.value.queue.isEmpty()) return
-        viewModelScope.launch { repository.persistQueue(state.value) }
+        viewModelScope.launch { queueMutex.withLock { repository.persistQueue(state.value) } }
     }
 
     suspend fun endSession() {
@@ -319,16 +351,20 @@ class PlayerViewModel @Inject constructor(
         connection.endSession()
     }
 
+    private fun saveMode(mode: PlaybackMode) {
+        if (state.value.currentSong?.musicQueue != MusicQueue.CHART) viewModelScope.launch { preferences.setMode(mode) }
+    }
+
     fun cycleMode() {
         val mode = connection.cycleMode()
-        viewModelScope.launch { preferences.setMode(mode) }
+        saveMode(mode)
         _message.value = mode.chineseName()
     }
 
     fun setMode(mode: PlaybackMode) {
         if (state.value.mode == mode) return
         connection.setMode(mode)
-        viewModelScope.launch { preferences.setMode(mode) }
+        saveMode(mode)
         _message.value = mode.chineseName()
     }
 

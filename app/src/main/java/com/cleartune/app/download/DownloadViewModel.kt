@@ -29,6 +29,7 @@ class DownloadViewModel @Inject constructor(
     )
 
     fun download(songs: List<Song>) = action {
+        if (songs.any { it.external }) return@action
         val result = repository.enqueue(songs)
         downloadEnqueueMessage(result)?.let { _messages.emit(it) }
     }

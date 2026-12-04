@@ -48,6 +48,7 @@ class AuthRepository @Inject constructor(
             sessions.activate(
                 credentials.copy(baseUrl = result.profile.baseUrl), result.profile,
                 credentialsStore.ensureSessionToken(),
+                userInitiatedLogin = true,
             )
         }
         return result

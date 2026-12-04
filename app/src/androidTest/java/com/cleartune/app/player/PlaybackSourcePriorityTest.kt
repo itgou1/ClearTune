@@ -5,6 +5,12 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.cleartune.app.auth.AccountSession
 import com.cleartune.core.database.DatabaseFactory
 import com.cleartune.core.database.DownloadEntity
+import com.cleartune.core.database.toEntity
+import com.cleartune.core.model.ChartEntry
+import com.cleartune.core.model.MusicChart
+import com.cleartune.core.database.QueueItemEntity
+import com.cleartune.core.model.fromChart
+import com.cleartune.core.player.PlayerUiState
 import com.cleartune.core.datastore.AppPreferences
 import com.cleartune.core.model.ServerCredentials
 import com.cleartune.core.model.ServerProfile
@@ -20,6 +26,44 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackSourcePriorityTest {
+    @Test fun chartPlayDoesNotKeepOrSyncAQueue() = fixture { f ->
+        val entry = ChartEntry(MusicChart.TRENDING, "same", "Track", "Artist", directId = "abc")
+        val external = entry.direct()!!.externalSong()
+        val local = f.song.fromChart(entry)
+        f.session.database.mediaDao().upsertSongs(listOf(f.song.toEntity()))
+        f.repository.persistQueue(PlayerUiState(queue = listOf(f.song), currentIndex = 0, positionMs = 7800))
+        assertEquals(7800L, f.repository.restoreQueue()!!.positionMs)
+        f.repository.discardLibraryQueue()
+        val state = PlayerUiState(queue = listOf(external, local), currentIndex = 0, positionMs = 19000)
+        f.repository.persistQueue(state)
+        assertNull(f.repository.restoreQueue())
+        assertNull(f.repository.newerServerQueue())
+        val url = Uri.parse(f.repository.urls(listOf(external), PlaybackNetwork.OTHER)!!.streams.getValue(external.id))
+        assertEquals("ctchart", url.scheme)
+        assertEquals(f.session.accountKey, url.host)
+        assertEquals(listOf("AUDIUS", "abc"), url.pathSegments)
+        f.session.revoke()
+        f.repository.saveServerQueue(state)
+        f.repository.saveServerQueue(PlayerUiState(queue = listOf(local), currentSong = local))
+        assertTrue(f.session.database.activityDao().pendingMutations().isEmpty())
+    }
+
+    @Test fun upgradeDropsParkedAndMixedQueuesAndKeepsOnlyAnActivePureLibrary() = fixture { f ->
+        val dao = f.session.database.queueDao()
+        fun row(queue: String, song: String, i: Int = 0) = QueueItemEntity(queueId = queue, songId = song,
+            position = i, isCurrent = i == 0, playbackPositionMs = 4200, updatedAt = 1)
+        for (active in listOf("charts", "current")) {
+            dao.upsert(listOf(row("current", f.song.id), row("charts", "ct-queue:0:old"), row("active-music", active)))
+            repeat(2) { f.repository.discardLegacyQueues() }
+            assertTrue(dao.queue("charts").isEmpty())
+            assertTrue(dao.queue("active-music").isEmpty())
+            assertEquals(if (active == "current") listOf(f.song.id) else emptyList(), dao.queue().map { it.songId })
+        }
+        dao.upsert(listOf(row("current", "ct-queue:1:old", 1)))
+        f.repository.discardLegacyQueues()
+        assertTrue(dao.queue().isEmpty())
+    }
+
     @Test fun mobileBitrateSurvivesOfflineRepositoryRecreation() = fixture { f ->
         f.preferences.setMobileAudioQuality(MobileAudioQuality.RATE_192)
         assertEquals("192", f.stream(PlaybackNetwork.MOBILE).getQueryParameter("maxBitRate"))

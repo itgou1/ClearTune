@@ -126,6 +126,88 @@ class PlayerMenusValidationTest {
         assertEquals(nextTop, nextSong.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top, 1f)
     }
 
+    private val entry = ChartEntry(MusicChart.TRENDING, "row", first.title, first.artistName, directId = "audio")
+
+    @Test fun discoveryOpensRankedListAndUnmatchedRowOffersManualChoice() = models { music, player ->
+        val pending = entry.copy(key = "unknown", title = "尚未匹配的录音", directId = null)
+        ui.runOnIdle {
+            player.charts.update(player.charts.settings.copy(enabled = true, visible = setOf(MusicSource.AUDIUS),
+                providers = setOf(MusicSource.AUDIUS), automatic = false))
+            player.charts.pages[entry.board] = com.cleartune.app.charts.ChartPage(listOf(entry, pending),
+                updated = System.currentTimeMillis())
+        }
+        var opened by mutableStateOf<MusicChart?>(null)
+        ui.setContent { ClearTuneTheme {
+            val board = opened
+            if (board == null) ChartOverview(player.charts, {}, {}, { opened = it }, {})
+            else ChartDetail(board, music, player, { opened = null }, {}, true, {}, {})
+        } }
+        ui.onNodeWithText("趋势榜").performClick()
+        ui.onNodeWithText("1 首可播放 · 跳过待选歌曲").assertIsDisplayed()
+        ui.onNodeWithText(pending.title).assertIsDisplayed()
+        ui.onNode(hasContentDescription("更多操作") and hasAnyAncestor(hasClickAction() and
+            hasAnyDescendant(hasText(pending.title))), useUnmergedTree = true).performClick()
+        ui.onNodeWithText("选择音源").assertIsDisplayed()
+        ui.onNodeWithText("加入播放队列").assertDoesNotExist()
+        ui.onNodeWithText("添加到歌单").assertDoesNotExist()
+    }
+
+    @Test fun chartManagementSeparatesVisibilityFromPlaybackAndRetainsPriority() = models { _, player ->
+        ui.setContent { ClearTuneTheme { ChartManagement(player.charts, {}) } }
+        ui.onNodeWithText("启用第三方排行榜").assertIsOff().performClick()
+        ui.onNodeWithText("Audius").performScrollTo().performClick()
+        ui.runOnIdle {
+            assertFalse(MusicSource.AUDIUS in player.charts.settings.visible)
+            assertTrue(player.charts.settings.accepts(MusicSource.AUDIUS))
+        }
+        ui.onNodeWithText("播放音源与顺序").performScrollTo().performClick()
+        ui.onNodeWithContentDescription("上移Audius").performScrollTo().performClick()
+        ui.onNodeWithText("哔哩哔哩").performScrollTo().performClick()
+        ui.runOnIdle {
+            assertEquals(MusicSource.AUDIUS, player.charts.settings.order.first())
+            assertFalse(player.charts.settings.accepts(MusicSource.BILI))
+            assertTrue(MusicSource.BILI in player.charts.settings.visible)
+        }
+    }
+
+    @Test fun chartPlayerRestrictsExternalActionsAndRestoresLocalActions() = models { music, player ->
+        val external = entry.direct()!!.externalSong()
+        var current by mutableStateOf(state.copy(currentSong = external, queue = listOf(external, second.fromChart(entry))))
+        ui.setContent { ClearTuneTheme { NowPlayingScreen(current, player, music, LyricsUiState(), false,
+            {}, {}, {}, { _, _ -> }, {}) } }
+        fun action(id: Int) = ui.onNodeWithContentDescription(context.getString(id))
+        action(R.string.like_song).assertIsNotEnabled()
+        action(R.string.lyrics).assertIsNotEnabled()
+        action(R.string.more_actions).performClick()
+        ui.onNodeWithText("切换音源").assertIsDisplayed()
+        listOf("添加到歌单", "下载歌曲", "音乐标签", "分享歌曲").forEach { ui.onNodeWithText(it).assertDoesNotExist() }
+        ui.onNodeWithText("查看榜单 · ${entry.board.label}").performClick()
+        val local = first.fromChart(entry)
+        ui.runOnIdle { current = state.copy(currentSong = local, queue = listOf(local, second.fromChart(entry))) }
+        action(R.string.like_song).assertIsEnabled()
+        action(R.string.lyrics).assertIsEnabled()
+        action(R.string.more_actions).performClick()
+        ui.onNodeWithText("添加到歌单").assertExists()
+        ui.onNodeWithText("下载歌曲").assertExists()
+    }
+
+    @Test fun playerShowsOneQueueAndPreservesRowPermissions() = models { music, player ->
+        val external = entry.direct()!!.externalSong()
+        ui.setContent { ClearTuneTheme { QueueScreen(state.copy(queue = listOf(external, second.fromChart(entry)), currentSong = external),
+            player, music, {}, {}, {}, {}) } }
+        ui.onNodeWithText(entry.board.label).assertExists()
+        ui.onNodeWithText("榜单队列").assertDoesNotExist()
+        ui.onNodeWithText("切换到曲库队列").assertDoesNotExist()
+        openQueueMenu(external.title)
+        ui.onNodeWithText("切换音源").assertIsDisplayed()
+        ui.onNodeWithText("添加到歌单").assertDoesNotExist()
+        ui.onNodeWithText(context.getString(R.string.like_song)).assertDoesNotExist()
+        ui.onNodeWithText("查看榜单").performClick()
+        openQueueMenu(second.title)
+        ui.onNodeWithText(context.getString(R.string.unlike_song)).assertIsDisplayed()
+        ui.onNodeWithText("添加到歌单").assertIsDisplayed()
+    }
+
     private fun queue(check: () -> Unit) = models { music, player ->
         ui.setContent { ClearTuneTheme { QueueScreen(state, player, music, {}, {}, {}, {}) } }
         check()

@@ -387,6 +387,19 @@ interface QueueDao {
         clear()
         upsert(items)
     }
+
+    @Query("""DELETE FROM queue_items WHERE queueId = 'current' AND (
+        EXISTS (SELECT 1 FROM queue_items WHERE queueId = 'active-music' AND songId = 'charts')
+        OR EXISTS (SELECT 1 FROM queue_items WHERE queueId = 'current' AND songId LIKE 'ct-queue:%'))""")
+    suspend fun discardObsoleteCurrentQueue()
+
+    @Transaction
+    suspend fun discardLegacyMusicQueues() {
+        discardObsoleteCurrentQueue()
+        clear("charts")
+        clear("active-music")
+    }
+
 }
 
 @Dao

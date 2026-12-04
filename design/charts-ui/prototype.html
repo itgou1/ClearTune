@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ClearTune · 排行榜与音源管理</title>
+<link rel="stylesheet" href="charts.css">
+<script defer src="icons.js"></script>
+<script defer src="charts.js"></script>
+</head>
+<body>
+<header class="review">
+  <div class="brand"><img src="../../app/src/main/res/drawable-nodpi/ic_launcher_owl.png" alt="">ClearTune <span>音乐排行榜</span></div>
+  <div class="options">
+    <select aria-label="预览场景" id="scenario">
+      <option value="listening">播放与切换</option>
+      <option value="entry">首页入口</option>
+      <option value="settings">榜单管理</option>
+      <option value="sources">音源设置</option>
+      <option value="online">列表操作</option>
+      <option value="player">主播放器</option>
+      <option value="local">曲库版本</option>
+      <option value="queue">当前播放队列</option>
+      <option value="states">异常与空状态</option>
+      <option value="rules">功能权限</option>
+    </select>
+    <button id="theme" aria-label="切换明暗主题" title="切换明暗主题"></button>
+    <button id="reset" aria-label="重置演示" title="重置演示"></button>
+  </div>
+</header>
+<nav id="scenes" aria-label="设计场景"></nav>
+<nav id="panes" aria-label="切换手机预览"></nav>
+<main></main>
+<section id="rules" hidden>
+  <h1>哪些操作可以使用？</h1>
+  <p>按每首歌实际使用的音源判断。只有选中当前账号中已确认的歌曲，才会向 Navidrome 写入数据。</p>
+  <div class="matrix"><table>
+    <thead><tr><th>功能</th><th>第三方音频</th><th>私人曲库版本</th><th>暂无音源</th></tr></thead>
+    <tbody>
+      <tr><th>播放、切歌、播放模式、均衡器</th><td>可用</td><td>可用</td><td>跳过该曲</td></tr>
+      <tr><th>拖动进度</th><td>按音频流能力</td><td>可用</td><td>不可用</td></tr>
+      <tr><th>下一首播放、加入队列、排序与移除</th><td>可用</td><td>可用</td><td>不可入队</td></tr>
+      <tr><th>歌曲详情、榜单出处、选择音源</th><td>可用</td><td>可用</td><td>可重新查找或选版本</td></tr>
+      <tr><th>喜欢、取消喜欢、添加到歌单</th><td>关闭</td><td>当前账号可用</td><td>关闭</td></tr>
+      <tr><th>下载、服务器分享、音乐标签</th><td>关闭</td><td>依服务器权限和配置</td><td>关闭</td></tr>
+      <tr><th>查看专辑、艺术家、歌词与刷新歌词</th><td>关闭</td><td>依曲库元数据</td><td>关闭</td></tr>
+      <tr><th>播放记录、听歌画像</th><td>不提交给服务器</td><td>沿用曲库规则</td><td>不记录</td></tr>
+      <tr><th>队列恢复与跨设备同步</th><td>榜单队列只在本次播放中有效</td><td>从榜单播放仍归榜单队列；曲库列表队列可同步</td><td>仅保留榜单名次</td></tr>
+    </tbody>
+  </table></div>
+  <h2>操作边界</h2>
+  <p><b>主播放器</b>　外部音频的爱心和歌词键置灰，保留布局。点按可查看原因。切换到同一首歌的曲库版本后，读取该版本的喜欢状态。</p>
+  <p><b>播放队列</b>　全 App 共用一个入口，只显示正在听的歌曲列表。点具体榜单从第一首可播放歌曲开始，点曲库歌曲按当前列表重建。另一来源的菜单不提供“下一首播放”。</p>
+  <p><b>回到曲库</b>　音乐库首页保持原布局。点歌后按所选列表及排序建立曲库队列，从那首歌开始播放。重复点同一首也从头播放。播放键仍可暂停或继续。</p>
+  <p><b>来源管理</b>　隐藏榜单只改变发现页。关闭音源会停止新的匹配和取流，已在播放的音频可听完。切换失败时继续原曲，刷新榜单保留当前队列。</p>
+  <p><b>隐私与匹配</b>　首次使用由用户开启，外部服务只接收榜单或歌曲查询。自动匹配限明确的同一录音，翻唱、现场及不确定版本由用户选择。音源选择按账号保存在本机。</p>
+</section>
+<footer>交互原型 · 每屏可独立操作 · 榜单、匹配、播放和曲库写入均为模拟</footer>
+</body>
+</html>

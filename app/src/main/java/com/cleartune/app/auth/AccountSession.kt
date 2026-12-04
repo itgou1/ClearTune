@@ -19,7 +19,10 @@ class AccountSession(
     val profile: ServerProfile,
     val token: String,
     val database: ClearTuneDatabase,
+    userInitiatedLogin: Boolean = false,
 ) {
+    private val loginQueueImport = java.util.concurrent.atomic.AtomicBoolean(userInitiatedLogin)
+    fun consumeLoginQueueImport(): Boolean = loginQueueImport.getAndSet(false)
     val accountKey = accountStorageKey(savedCredentials.baseUrl, savedCredentials.username)
     @Volatile var active: Boolean = true
         private set
@@ -35,14 +38,14 @@ class AccountSessions @Inject constructor(@param:ApplicationContext private val 
 
     fun requireCurrent(): AccountSession = checkNotNull(current).also { check(it.active) }
 
-    fun activate(credentials: ServerCredentials, profile: ServerProfile, token: String) {
+    fun activate(credentials: ServerCredentials, profile: ServerProfile, token: String, userInitiatedLogin: Boolean = false) {
         current?.revoke()
         com.cleartune.app.artwork.ArtworkCache.clearUrls()
         val key = accountStorageKey(credentials.baseUrl, credentials.username)
         // Keep old handles valid for cancelled operations that are still unwinding. They can
         // only write their original account DB, never the newly selected account's DB.
         val database = databases.getOrPut(key) { DatabaseFactory.create(context, key) }
-        current = AccountSession(credentials, profile, token, database)
+        current = AccountSession(credentials, profile, token, database, userInitiatedLogin)
     }
 
     suspend fun revoke() {

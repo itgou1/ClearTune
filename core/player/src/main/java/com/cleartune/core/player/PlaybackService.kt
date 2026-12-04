@@ -154,7 +154,7 @@ class PlaybackService : MediaLibraryService() {
         }.getOrDefault(directDataSourceFactory)
 
         player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(RadioMediaSourceFactory(playbackDataSourceFactory, directDataSourceFactory))
+            .setMediaSourceFactory(RadioMediaSourceFactory(playbackDataSourceFactory, directDataSourceFactory, chartDataSource(this)))
             .build().apply {
             // AudioTrack may be prepared before saved settings/native effects finish.
             // Its very first buffer must never inherit the default full volume.
@@ -366,6 +366,8 @@ class PlaybackService : MediaLibraryService() {
 
     companion object {
         private var activeService: PlaybackService? = null
+
+        internal fun cancelForcedNext() { activeService?.restorePlaybackModeAfterForcedNext() }
 
         internal fun forceNext(mediaId: String, item: MediaItem?): Boolean =
             activeService?.forceNext(mediaId, item) == true

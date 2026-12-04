@@ -548,6 +548,7 @@ class MusicViewModel @Inject constructor(
     }
 
     fun setSongFavorite(song: Song, favorite: Boolean) {
+        if (song.external) return
         val starredAt = System.currentTimeMillis().takeIf { favorite }
         _searchState.update { state ->
             state.copy(results = state.results.withSongFavorite(song.id, starredAt))
@@ -578,6 +579,7 @@ class MusicViewModel @Inject constructor(
     }
 
     private fun requestLyrics(song: Song, forceRefresh: Boolean) {
+        if (song.external) return
         if (lyricsSongId == song.id && lyricsJob?.isActive == true) return
         lyricsJob?.cancel()
         lyricsSongId = song.id
@@ -649,6 +651,7 @@ class MusicViewModel @Inject constructor(
     }
 
     fun addPlaylistSong(id: String, songId: String) {
+        if (songId.startsWith("ct-chart:")) return
         viewModelScope.launch {
             val result = repository.addPlaylistSongs(id, listOf(songId))
             reportPlaylistAction(id, result.error, when {
@@ -672,6 +675,7 @@ class MusicViewModel @Inject constructor(
     }
 
     private fun submitPlaylistSongs(songIds: List<String>, playlistId: String? = null, newName: String? = null) {
+        if (songIds.any { it.startsWith("ct-chart:") }) return
         if (songIds.isEmpty() || _playlistSongAddState.value.isAdding) return
         _playlistSongAddState.value = PlaylistSongAddUiState(isAdding = true)
         viewModelScope.launch {

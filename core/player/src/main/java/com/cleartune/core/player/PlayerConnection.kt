@@ -15,6 +15,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.cleartune.core.model.PlaybackMode
 import com.cleartune.core.model.Song
+import com.cleartune.core.model.musicQueue
 import com.google.common.util.concurrent.ListenableFuture
 import java.net.URI as JavaUri
 import java.util.concurrent.Executor
@@ -54,6 +55,11 @@ class PlayerConnection(context: Context) {
     private val queueUndoSnapshots = LinkedHashMap<Long, QueueUndoSnapshot>()
     private var nextQueueUndoToken = 1L
     private var released = false
+    private data class VersionSwitch(
+        val index: Int, val previous: MediaItem, val nextId: String, val position: Long,
+        val onFailure: () -> Unit,
+    )
+    private var switching: VersionSwitch? = null
     // Media3 can retain the previous source's error while a replacement queue is idle.
     private var deferredQueueError: androidx.media3.common.PlaybackException? = null
 
@@ -61,9 +67,28 @@ class PlayerConnection(context: Context) {
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
 
     private val listener = object : Player.Listener {
-        override fun onEvents(player: Player, events: Player.Events) = publish(player)
+        override fun onEvents(player: Player, events: Player.Events) {
+            switching?.let { pending ->
+                if (player.currentMediaItemIndex != pending.index || player.currentMediaItem?.mediaId != pending.nextId ||
+                    (events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED) && player.playbackState == Player.STATE_READY)) {
+                    switching = null
+                }
+            }
+            publish(player)
+        }
 
         override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+            val pending = switching
+            switching = null
+            val player = controller
+            if (pending != null && player != null && player.currentMediaItemIndex == pending.index &&
+                player.currentMediaItem?.mediaId == pending.nextId) {
+                player.replaceMediaItem(pending.index, pending.previous)
+                player.seekTo(pending.index, pending.position)
+                player.prepare()
+                pending.onFailure()
+                return
+            }
             deferredQueueError = null
             _state.value = _state.value.copy(
                 status = PlaybackStatus.ERROR,
@@ -121,7 +146,9 @@ class PlayerConnection(context: Context) {
         positionMs: Long = 0,
         playWhenReady: Boolean = true,
     ) {
-        if (songs.isEmpty()) return
+        if (songs.isEmpty() || songs.any { it.musicQueue != songs.first().musicQueue }) return
+        queueUndoSnapshots.clear()
+        switching = null
         if (controller == null) {
             pendingQueue = PendingQueue(
                 songs,
@@ -162,6 +189,7 @@ class PlayerConnection(context: Context) {
         }
         if (items.isEmpty()) return
         controller?.apply {
+            PlaybackService.cancelForcedNext()
             deferredQueueError = if (!playWhenReady) playerError else null
             // Restoring a queue must not open the audio source until playback is requested.
             // Stop an already prepared source too, e.g. when a newer server queue replaces it.
@@ -175,6 +203,7 @@ class PlayerConnection(context: Context) {
                 prepare()
                 play()
             }
+            publish(this)
         }
     }
 
@@ -221,7 +250,8 @@ class PlayerConnection(context: Context) {
         for (index in 0 until player.mediaItemCount) {
             val item = player.getMediaItemAt(index)
             if (item.mediaId != song.id) continue
-            val extras = Bundle(item.mediaMetadata.extras ?: Bundle()).apply { SessionSongMetadata.write(this, song) }
+            val updated = song.copy(chart = SessionSongMetadata.read(item).chart)
+            val extras = Bundle(item.mediaMetadata.extras ?: Bundle()).apply { SessionSongMetadata.write(this, updated) }
             val metadata = item.mediaMetadata.buildUpon().setTitle(song.title).setArtist(song.artistName)
                 .setAlbumTitle(song.albumName).setExtras(extras)
                 .setArtworkUri(artworkUrl?.let(Uri::parse)).build()
@@ -265,13 +295,9 @@ class PlayerConnection(context: Context) {
 
     fun hasActiveQueue(): Boolean = (controller?.mediaItemCount ?: 0) > 0
 
-    fun playNext(song: Song, streamUrl: String? = null, artworkUrl: String? = null) {
-        if (streamUrl != null) sourceUris = sourceUris + (song.id to streamUrl)
-        val mediaController = controller ?: return
-        songMap = songMap + (song.id to song)
-        val item = streamUrl?.let { stream ->
+    private fun queueItem(song: Song, stream: String, artworkUrl: String?): MediaItem {
             val replayGainQueue = ReplayGainMetadata.queueValues(listOf(song))
-            MediaItem.Builder()
+            return MediaItem.Builder()
                 .setMediaId(song.id)
                 .setUri(stream)
                 .setMediaMetadata(
@@ -289,6 +315,40 @@ class PlayerConnection(context: Context) {
                 )
                 .apply { playbackCacheKey(song.id, stream)?.let(::setCustomCacheKey) }
                 .build()
+    }
+
+    fun replaceVersion(index: Int, original: Song, version: Song, stream: String, artworkUrl: String?,
+        onFailure: () -> Unit = {}): Boolean {
+        val player = controller ?: return false
+        if (index !in 0 until player.mediaItemCount) return false
+        val previous = player.getMediaItemAt(index)
+        if (previous.mediaId != original.id || SessionSongMetadata.read(previous).chart != original.chart) return false
+        val item = queueItem(version, stream, artworkUrl)
+        sourceUris = sourceUris + (version.id to stream)
+        songMap = songMap + (version.id to version)
+        val position = player.currentPosition.coerceAtLeast(0)
+        val current = index == player.currentMediaItemIndex
+        player.replaceMediaItem(index, item)
+        if (current) {
+            val restoreItem = sourceUris[original.id]?.let { previous.buildUpon().setUri(it).build() } ?: previous
+            switching = VersionSwitch(index, restoreItem, version.id, position, onFailure)
+            val duration = version.durationSeconds * 1000
+            player.seekTo(index, if (duration > 0) position.coerceAtMost(duration - 1) else position)
+            if (player.playWhenReady && player.playbackState == Player.STATE_IDLE) player.prepare()
+        }
+        return true
+    }
+
+    fun playNext(song: Song, streamUrl: String? = null, artworkUrl: String? = null, append: Boolean = false) {
+        val current = controller?.currentMediaItem?.let(SessionSongMetadata::read)
+        if (current != null && current.musicQueue != song.musicQueue) return
+        if (streamUrl != null) sourceUris = sourceUris + (song.id to streamUrl)
+        val mediaController = controller ?: return
+        songMap = songMap + (song.id to song)
+        val item = streamUrl?.let { queueItem(song, it, artworkUrl) }
+        if (append && item != null) {
+            mediaController.addMediaItem(item)
+            return
         }
         if (PlaybackService.forceNext(song.id, item)) return
 
@@ -327,6 +387,7 @@ class PlayerConnection(context: Context) {
 
     fun release() {
         released = true
+        switching = null
         pendingQueue = null
         songMap = emptyMap()
         queueUndoSnapshots.clear()
@@ -376,7 +437,10 @@ class PlayerConnection(context: Context) {
         val currentError = player.playerError?.takeUnless { it === deferredQueueError }
         val queue = (0 until player.mediaItemCount).map { index ->
             val item = player.getMediaItemAt(index)
-            songMap[item.mediaId] ?: SessionSongMetadata.read(item)
+            val cached = songMap[item.mediaId]
+            if (cached == null || cached.chart != null || SessionSongMetadata.hasChart(item)) {
+                SessionSongMetadata.read(item)
+            } else cached
         }
         songMap = queue.associateBy(Song::id)
         val index = player.currentMediaItemIndex.takeIf { it in queue.indices } ?: -1
@@ -457,10 +521,13 @@ internal object SessionSongMetadata {
     private const val LAST_PLAYED_AT = "${PREFIX}last_played_at"
     private const val STARRED_AT = "${PREFIX}starred_at"
     private const val CREATED_AT = "${PREFIX}created_at"
+    private const val CHART = "com.cleartune.song.chart"
+    fun hasChart(item: MediaItem) = item.mediaMetadata.extras?.containsKey(CHART) == true
     private const val IS_RADIO = "${PREFIX}is_radio"
 
     fun write(extras: Bundle, song: Song) = extras.apply {
         putBoolean(IS_RADIO, song.isRadio)
+        song.chart?.let { putString(CHART, it.encode()) }
         song.artistId?.let { putString(ARTIST_ID, it) }
         song.albumId?.let { putString(ALBUM_ID, it) }
         putLong(DURATION_SECONDS, song.durationSeconds)
@@ -507,6 +574,7 @@ internal object SessionSongMetadata {
             createdAt = extras.optionalLong(CREATED_AT),
             replayGain = ReplayGainMetadata.values(extras).replayGain,
             isRadio = extras?.getBoolean(IS_RADIO, false) ?: false,
+            chart = com.cleartune.core.model.ChartVersion.decode(extras?.getString(CHART)),
         )
     }
 

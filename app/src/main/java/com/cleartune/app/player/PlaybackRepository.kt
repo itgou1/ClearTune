@@ -18,6 +18,8 @@ import com.cleartune.core.datastore.AppPreferences
 import com.cleartune.core.datastore.MobileAudioQuality
 import com.cleartune.core.model.PlayEventType
 import com.cleartune.core.model.Song
+import com.cleartune.core.model.allowsServerQueue
+import com.cleartune.core.datastore.ChartPreferences
 import com.cleartune.core.network.LibraryRemoteDataSource
 import com.cleartune.core.network.OpenSubsonicApiFactory
 import com.cleartune.core.network.RemoteResult
@@ -51,6 +53,7 @@ class PlaybackRepository @Inject constructor(
     private val apiFactory: OpenSubsonicApiFactory,
     private val preferences: AppPreferences,
 ) {
+    val charts = ChartPreferences(context, session.accountKey)
     private val database = session.database
     private val queueDao = database.queueDao()
     private val mediaDao = database.mediaDao()
@@ -90,8 +93,14 @@ class PlaybackRepository @Inject constructor(
         val streams = mutableMapOf<String, String>()
         var usesStreaming = false
         val device = com.cleartune.app.download.DeviceDownloads(context)
-        val publicFiles = device.playbackFiles(session.accountKey, songs.map { it.id }.toSet())
+        val publicFiles = device.playbackFiles(session.accountKey, songs.filterNot { it.external }.map { it.id }.toSet())
         songs.forEach { song ->
+            if (song.external) {
+                val version = song.chart ?: return null
+                streams[song.id] = Uri.Builder().scheme("ctchart").authority(session.accountKey)
+                    .appendPath(version.source.name).appendPath(version.sourceId).build().toString()
+                return@forEach
+            }
             val download = database.downloadDao().forSong(song.id)
             val publicFile = publicFiles[song.id]?.takeIf { it.uri !in rejectedLocalUris }
             val localUri = publicFile?.uri ?: download?.localUri?.takeIf {
@@ -132,6 +141,7 @@ class PlaybackRepository @Inject constructor(
         return PlaybackUrls(
             streams = streams,
             artwork = songs.mapNotNull { song ->
+                if (song.external) return@mapNotNull song.chart?.artwork?.let { song.id to it }
                 song.coverArtId.displayableArtworkId()?.let {
                     val local = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         com.cleartune.app.artwork.ArtworkCache.localFile(context, session.accountKey, it)
@@ -143,21 +153,24 @@ class PlaybackRepository @Inject constructor(
         )
     }
 
+    suspend fun discardLegacyQueues() = queueDao.discardLegacyMusicQueues()
+    suspend fun discardLibraryQueue() {
+        session.consumeLoginQueueImport()
+        queueDao.clear()
+    }
+
     suspend fun restoreQueue(): RestoredQueue? {
-        val items = queueDao.queue()
-        if (items.isEmpty()) return null
-        val songs = items.mapNotNull { mediaDao.song(it.songId)?.toModel() }
-        if (songs.isEmpty()) return null
-        val current = items.indexOfFirst(QueueItemEntity::isCurrent).takeIf { it >= 0 } ?: 0
-        return RestoredQueue(
-            songs = songs,
-            currentIndex = current.coerceIn(songs.indices),
-            positionMs = items.getOrNull(current)?.playbackPositionMs ?: 0,
-        )
+        val rows = queueDao.queue().mapNotNull { item -> mediaDao.song(item.songId)?.toModel()?.let { item to it } }
+        if (rows.isEmpty()) return null
+        val current = rows.indexOfFirst { it.first.isCurrent }.coerceAtLeast(0)
+        return RestoredQueue(rows.map { it.second }, current, rows[current].first.playbackPositionMs)
     }
 
     suspend fun newerServerQueue(): RestoredQueue? {
-        val localChangedAt = queueDao.queue().maxOfOrNull(QueueItemEntity::updatedAt) ?: 0
+        // A new login may import the private server queue once. A cold start with no
+        // current library queue must not resurrect the queue discarded for a chart.
+        val onLogin = session.consumeLoginQueueImport()
+        val localChangedAt = queueDao.queue().maxOfOrNull(QueueItemEntity::updatedAt) ?: if (onLogin) 0L else return null
         val result = remote()?.playQueue() ?: return null
         if (result !is RemoteResult.Success) return null
         val queue = result.value
@@ -171,24 +184,16 @@ class PlaybackRepository @Inject constructor(
     }
 
     suspend fun persistQueue(state: PlayerUiState) {
-        // Radio is ephemeral; preserve the user's last music queue for the next launch.
-        if (state.queue.any { it.isRadio || it.id.startsWith("device:") }) return
+        if (!state.queue.allowsServerQueue()) return
         val now = System.currentTimeMillis()
-        queueDao.replace(
-            state.queue.mapIndexed { index, song ->
-                QueueItemEntity(
-                    songId = song.id,
-                    position = index,
-                    isCurrent = index == state.currentIndex,
-                    playbackPositionMs = if (index == state.currentIndex) state.positionMs else 0,
-                    updatedAt = now,
-                )
-            },
-        )
+        queueDao.replace(state.queue.mapIndexed { index, song ->
+            QueueItemEntity(songId = song.id, position = index, isCurrent = index == state.currentIndex,
+                playbackPositionMs = if (index == state.currentIndex) state.positionMs else 0, updatedAt = now)
+        })
     }
 
     suspend fun saveServerQueue(state: PlayerUiState) {
-        if (state.queue.any { it.isRadio || it.id.startsWith("device:") }) return
+        if (!state.queue.allowsServerQueue()) return
         val remote = remote() ?: return queuePendingMutation(state)
         when (
             remote.saveQueue(
@@ -203,6 +208,7 @@ class PlaybackRepository @Inject constructor(
     }
 
     suspend fun recordStarted(songId: String) {
+        if (songId.startsWith("ct-chart:")) return
         val now = System.currentTimeMillis()
         activityDao.addPlayEvent(
             PlayEventEntity(songId = songId, type = PlayEventType.STARTED.name, occurredAt = now),
@@ -254,6 +260,7 @@ class PlaybackRepository @Inject constructor(
     }
 
     suspend fun submitScrobble(songId: String) {
+        if (songId.startsWith("ct-chart:")) return
         if (!session.active) return
         // Save before networking: offline listening must affect recommendations immediately.
         activityDao.recordCompletedPlay(songId, System.currentTimeMillis())
