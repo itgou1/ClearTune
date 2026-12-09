@@ -70,11 +70,11 @@ class MusicTagEntryUiTest {
             ui.onNodeWithContentDescription(context.getString(R.string.more_actions)).performClick()
             if (playerScreen) {
                 ui.onNodeWithText(context.getString(R.string.playback_mode)).assertDoesNotExist()
-                val heading = ui.onNodeWithText(context.getString(R.string.more_actions)).fetchSemanticsNode().boundsInRoot
-                val tag = ui.onNodeWithText("音乐标签").fetchSemanticsNode().boundsInRoot
+                val heading = ui.onNode(hasText(song.title) and hasAnyAncestor(isDialog())).fetchSemanticsNode().boundsInRoot
+                val tag = ui.onNodeWithText("编辑音乐标签").fetchSemanticsNode().boundsInRoot
                 assertTrue("Menu heading should precede music tags", heading.bottom <= tag.top)
             }
-            ui.onNodeWithText("音乐标签").assertIsDisplayed().performClick()
+            ui.onNodeWithText("编辑音乐标签").assertIsDisplayed().performClick()
             ui.runOnIdle { assertEquals(song.id, opened?.id) }
         } finally {
             ui.runOnIdle { store.clear() }

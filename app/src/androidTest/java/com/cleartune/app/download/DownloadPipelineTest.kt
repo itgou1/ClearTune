@@ -4,6 +4,16 @@ import android.media.MediaPlayer
 import android.graphics.Bitmap
 import com.cleartune.app.artwork.ArtworkCache
 import android.net.Uri
+import androidx.activity.ComponentActivity
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.*
+import com.cleartune.app.DownloadsScreen
+import com.cleartune.core.designsystem.ClearTuneTheme
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.work.*
@@ -22,6 +32,9 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -32,6 +45,109 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class DownloadPipelineTest {
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun largeBatchKeepsOrderAndDownloadsEachSongOnceWithThreeTransfers() = runAndroidComposeUiTest<ComponentActivity> {
+        val ui = this
+        runBlocking(Dispatchers.IO) { fixture { f ->
+            val songs = (1..30).map { f.song.copy(id = "batch-$it", title = "测试曲目 %02d".format(it), coverArtId = null) }
+            val ids = songs.map { it.id }
+            f.session.database.mediaDao().upsertSongs(songs.map { it.toEntity() })
+            f.server.tracks = songs.mapIndexed { index, song ->
+                song.id to f.server.audio.copyOf().apply { this[44] = index.toByte() }
+            }.toMap()
+            val start = CountDownLatch(1)
+            val midway = CountDownLatch(1)
+            f.server.transferGate = start
+            f.server.midwayGate = midway
+            f.server.chunkDelayMs = 20
+            var visible by mutableStateOf(true)
+            fun capture(name: String) {
+                if (InstrumentationRegistry.getArguments().getString("captureBatch") != "true") return
+                val image = ui.onRoot().captureToImage().asAndroidBitmap()
+                File(f.context.cacheDir, "batch-30-$name.png").outputStream().use {
+                    image.compress(Bitmap.CompressFormat.PNG, 100, it)
+                }
+            }
+            try {
+                assertEquals(30, f.repository.enqueue(songs).queuedCount)
+                withTimeout(20_000) { while (f.server.requests.size < 3) delay(50) }
+                val duplicate = f.repository.enqueue(songs)
+                assertEquals(0, duplicate.queuedCount)
+                assertEquals(30, duplicate.alreadyQueuedCount)
+                val queued = f.repository.downloads.first()
+                assertEquals(ids, queued.map { it.songId })
+                assertEquals(3, queued.count { it.state == DownloadState.DOWNLOADING })
+                assertEquals(27, queued.count { it.state == DownloadState.QUEUED })
+                val device = DeviceDownloads(f.context)
+                assertTrue(device.completedSongs().none { it.account == f.session.accountKey })
+                ui.setContent {
+                    if (visible) ClearTuneTheme(darkTheme = false) {
+                        var tasks by remember { mutableStateOf(true) }
+                        val rows by f.repository.downloads.collectAsState(queued)
+                        DownloadsScreen(rows, songs, tasks, { tasks = it }, {}, { _, _ -> }, {}, {}, {})
+                    }
+                }
+                ui.onNodeWithText("最多同时下载 3 首").assertIsDisplayed()
+                capture("queue")
+                val anchorSong = songs[14]
+                ui.onNode(hasScrollAction()).performScrollToKey("song:${anchorSong.id}")
+                val anchor = ui.onNodeWithText(anchorSong.title)
+                val before = anchor.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top
+                start.countDown()
+                withTimeout(15_000) {
+                    f.repository.downloads.first { rows -> rows.count { it.bytesDownloaded > 0 && it.state == DownloadState.DOWNLOADING } == 3 }
+                }
+                val after = anchor.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top
+                assertEquals("A progress update must not displace a visible queue row", before, after, 1f)
+                midway.countDown()
+                val completed = withTimeout(120_000) {
+                    f.repository.downloads.first { rows ->
+                        assertEquals(queued.map { it.requestId }, rows.map { it.requestId })
+                        assertTrue(rows.count { it.state == DownloadState.DOWNLOADING } <= 3)
+                        assertFalse(rows.any { it.state == DownloadState.FAILED })
+                        rows.all { it.state == DownloadState.COMPLETED }
+                    }
+                }
+                assertEquals(30, completed.size)
+                val workIds = completed.map { UUID.fromString(it.requestId) }.toSet()
+                withTimeout(15_000) {
+                    WorkDownloadScheduler(f.context).observe().first { work ->
+                        work.count { it.id in workIds && it.state == WorkInfo.State.SUCCEEDED } == 30
+                    }
+                }
+                assertEquals(30, f.repository.enqueue(songs).alreadyDownloadedCount)
+                assertEquals(3, f.server.peakTransfers.get())
+                assertEquals(ids.sorted(), f.server.requestedIds.sorted())
+                val files = device.completedSongs().filter { it.account == f.session.accountKey }
+                assertEquals(ids.sorted(), files.map { it.song.id }.sorted())
+                for (file in files) {
+                    val song = songs.single { it.id == file.song.id }
+                    assertEquals(downloadFileName(song.artistName, song.title, song.suffix), file.name)
+                    val bytes = f.context.contentResolver.openInputStream(Uri.parse(file.uri))!!.use { it.readBytes() }
+                    assertArrayEquals(f.server.tracks.getValue(song.id), bytes)
+                }
+                val root = File(f.context.filesDir, "accounts/${f.session.accountKey}")
+                assertTrue(listOf("download_tasks", "offline_music").none { folder ->
+                    File(root, folder).walkTopDown().any { it.isFile && it.extension in setOf("part", "revision") }
+                })
+                ui.onNodeWithText("暂无任务").assertIsDisplayed()
+                capture("finished")
+                ui.onNodeWithText("已下载").performClick()
+                ui.waitUntil(timeoutMillis = 10_000) {
+                    ui.onAllNodesWithText("已下载 30 首", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                capture("files")
+                android.util.Log.i("ClearTuneBatchTest", "initial=3+27 peak=${f.server.peakTransfers.get()} requests=${f.server.requests.size} " +
+                    "verified=${files.size} bytes=${files.sumOf { it.bytes }} anchorDeltaPx=${after - before}")
+            } finally {
+                start.countDown()
+                midway.countDown()
+                ui.runOnIdle { visible = false }
+                ui.waitForIdle()
+            }
+        } }
+    }
+
     @Test fun actualDownloadPublishesProgressAndPlaysOffline() = runBlocking {
         fixture { f ->
             val seen = CopyOnWriteArrayList<DownloadItem>()
@@ -127,6 +243,19 @@ class DownloadPipelineTest {
         }
     }
 
+    @Test fun persistentServerErrorStopsAfterTwoRetries() = runBlocking {
+        fixture(code = 503) { f ->
+            f.repository.enqueue(listOf(f.song))
+            val row = f.awaitState("FAILED")
+            val work = withTimeout(10_000) {
+                WorkManager.getInstance(f.context).getWorkInfoByIdFlow(UUID.fromString(row.requestId))
+                    .filterNotNull().first { it.state.isFinished }
+            }
+            assertEquals(WorkInfo.State.FAILED, work.state)
+            assertEquals(3, f.server.requests.size)
+        }
+    }
+
     @Test fun reopeningReconcilesOrphanedTasksInsteadOfWaitingForever() = runBlocking {
         fixture { f ->
             f.dao.upsert(DownloadEntity(UUID.randomUUID().toString(), f.song.id, "QUEUED",
@@ -169,6 +298,104 @@ class DownloadPipelineTest {
             val failed = f.awaitState("FAILED")
             assertTrue(failed.failureReason!!.contains("登录"))
             assertTrue(f.server.requests.isEmpty())
+        }
+    }
+
+    @Test fun failedTaskResumesAllSegmentsBeforePublishingWithTheSongName() = runBlocking {
+        fixture { f ->
+            val oldId = UUID.randomUUID().toString()
+            val offset = 192 * 1024
+            val folder = File(f.context.filesDir, "accounts/${f.session.accountKey}/offline_music").apply { mkdirs() }
+            File(folder, "$oldId.part").writeBytes(f.server.audio.copyOf(offset))
+            f.dao.upsert(DownloadEntity(oldId, f.song.id, "FAILED", offset.toLong(), f.song.sizeBytes,
+                null, "下载中断", System.currentTimeMillis()))
+            f.server.maxRangeBytes = 32 * 1024
+            f.repository.retry(f.repository.downloads.first().single(), f.song)
+            val row = f.awaitState("COMPLETED")
+            assertEquals((offset until f.server.audio.size step f.server.maxRangeBytes).map { it.toLong() }, f.server.requests.toList())
+            val completed = DeviceDownloads(f.context).completedSongs().single { it.account == f.session.accountKey }
+            assertEquals(f.song.title, completed.song.title)
+            assertEquals(downloadFileName(f.song.artistName, f.song.title, f.song.suffix), completed.name)
+            assertEquals(f.song.sizeBytes, row.bytesDownloaded)
+            assertArrayEquals(f.server.audio, f.context.contentResolver.openInputStream(Uri.parse(completed.uri))!!.use { it.readBytes() })
+        }
+    }
+
+    @Test fun repeatedFailuresReuseOneCheckpointAndRemovalKeepsItsRowUntilFilesAreGone() = runBlocking {
+        fixture(403) { f ->
+            val oldId = UUID.randomUUID().toString()
+            val legacy = File(f.context.filesDir, "accounts/${f.session.accountKey}/offline_music").apply { mkdirs() }
+            val prefix = f.server.audio.copyOf(32_000)
+            File(legacy, "$oldId.part").writeBytes(prefix)
+            File(legacy, "$oldId.revision").writeText("0")
+            f.dao.upsert(DownloadEntity(oldId, f.song.id, "FAILED", prefix.size.toLong(), f.song.sizeBytes, null, null, 0))
+            val other = UUID.randomUUID().toString()
+            f.dao.upsert(DownloadEntity(other, "other-song", "PAUSED", 0, null, null, null, 0))
+            val partial = DownloadCheckpoint(f.context, f.session.accountKey, f.song.id).partial
+            val marker = File(partial.parentFile, "${partial.nameWithoutExtension}.revision")
+            repeat(3) {
+                val item = f.repository.downloads.first().first()
+                assertEquals(f.song.id, item.songId)
+                assertEquals(1, f.repository.retry(item, f.song).queuedCount)
+                val failed = f.awaitState("FAILED")
+                assertNotEquals(item.requestId, failed.requestId)
+                assertEquals(prefix.size.toLong(), failed.bytesDownloaded)
+                assertArrayEquals(prefix, partial.readBytes())
+                assertEquals(setOf(partial, marker), partial.parentFile!!.listFiles()!!.toSet())
+                assertTrue(legacy.listFiles()!!.isEmpty())
+            }
+            // A filesystem failure after removing the audio must leave a selectable task.
+            assertTrue(marker.delete())
+            assertTrue(marker.mkdir())
+            val item = f.repository.downloads.first().first()
+            assertTrue(runCatching { f.repository.delete(item) }.isFailure)
+            assertEquals("FAILED", f.dao.forSong(f.song.id)?.state)
+            assertTrue(marker.delete())
+            f.repository.delete(item)
+            assertNull(f.dao.forSong(f.song.id))
+            assertTrue(partial.parentFile!!.listFiles()!!.isEmpty())
+        }
+    }
+
+    @Test fun invalidatedCheckpointRestartsFromZeroAndCancellingAnActiveTransferRemovesItsFiles() = runBlocking {
+        fixture { f ->
+            val checkpoint = DownloadCheckpoint(f.context, f.session.accountKey, f.song.id)
+            val oldId = UUID.randomUUID().toString()
+            f.dao.upsert(DownloadEntity(oldId, f.song.id, "PAUSED", 1024, f.song.sizeBytes, null, null, 0))
+            checkpoint.locked {
+                checkpoint.prepare(0)
+                checkpoint.partial.writeBytes(ByteArray(1024))
+            }
+            com.cleartune.core.player.AudioFileRevision.bump(f.context, f.session.accountKey, f.song.id)
+            f.server.chunkDelayMs = 100
+            assertEquals(1, f.repository.retry(f.repository.downloads.first().single(), f.song).queuedCount)
+            val active = withTimeout(20_000) {
+                f.repository.downloads.first { it.single().bytesDownloaded > 4096 }.single()
+            }
+            assertEquals(listOf(0L), f.server.requests.toList())
+            f.repository.delete(active)
+            assertTrue(checkpoint.partial.parentFile!!.listFiles()!!.isEmpty())
+            assertNull(f.dao.forSong(f.song.id))
+            assertTrue(DeviceDownloads(f.context).completedSongs().none { it.account == f.session.accountKey })
+            assertEquals(0, f.repository.retry(active, f.song).queuedCount)
+        }
+    }
+
+    @Test fun deletingFailedTaskOnlyRemovesThatTasksLegacyFiles() = runBlocking {
+        fixture { f ->
+            val folder = File(f.context.filesDir, "accounts/${f.session.accountKey}/offline_music").apply { mkdirs() }
+            val id = UUID.randomUUID().toString()
+            val other = UUID.randomUUID().toString()
+            for (owner in listOf(id, other)) {
+                File(folder, "$owner.part").writeBytes(byteArrayOf(1))
+                File(folder, "$owner.revision").writeText("0")
+            }
+            f.dao.upsert(DownloadEntity(id, f.song.id, "FAILED", 1, null, null, null, 0))
+            f.dao.upsert(DownloadEntity(other, "other-song", "PAUSED", 1, null, null, null, 0))
+            f.repository.delete(f.repository.downloads.first().single { it.songId == f.song.id })
+            assertNull(f.dao.forRequest(id))
+            assertNotNull(f.dao.forRequest(other))
+            assertEquals(setOf("$other.part", "$other.revision"), folder.list()!!.toSet())
         }
     }
 
@@ -282,6 +509,14 @@ class DownloadPipelineTest {
         private val socket = ServerSocket(0)
         val port = socket.localPort
         val requests = CopyOnWriteArrayList<Long>()
+        val requestedIds = CopyOnWriteArrayList<String>()
+        @Volatile var tracks = emptyMap<String, ByteArray>()
+        @Volatile var midwayGate: CountDownLatch? = null
+        @Volatile var transferGate: CountDownLatch? = null
+        @Volatile var chunkDelayMs = 25L
+        @Volatile var maxRangeBytes = Int.MAX_VALUE
+        private val activeTransfers = AtomicInteger()
+        val peakTransfers = AtomicInteger()
         val audio = ByteBuffer.allocate(320_044).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray()); putInt(320_036); put("WAVEfmt ".toByteArray())
             putInt(16); putShort(1); putShort(1); putInt(16_000); putInt(32_000)
@@ -304,7 +539,12 @@ class DownloadPipelineTest {
                                     if (line.startsWith("Range:", true)) range = line.substringAfter("bytes=").substringBefore("-").toLong()
                                 }
                                 val code = if (isCover) coverResponseCode else responseCode
-                                if (!isCover) requests.add(range)
+                                val songId = Uri.parse(requestLine.substringAfter(' ').substringBefore(' ')).getQueryParameter("id").orEmpty()
+                                val payload = tracks[songId] ?: audio
+                                if (!isCover) {
+                                    requestedIds.add(songId)
+                                    requests.add(range)
+                                }
                                 val output = it.getOutputStream()
                                 if (code != 200) {
                                     output.write("HTTP/1.1 $code Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
@@ -314,17 +554,24 @@ class DownloadPipelineTest {
                                         "Content-Length: ${imageBytes.size}\r\nConnection: close\r\n\r\n").toByteArray())
                                     output.write(imageBytes)
                                 } else {
-                                    val status = if (range > 0) 206 else 200
-                                    val contentRange = if (range > 0) "Content-Range: bytes $range-${audio.lastIndex}/${audio.size}\r\n" else ""
-                                    output.write(("HTTP/1.1 $status OK\r\nContent-Type: audio/wav\r\n" +
-                                        "Content-Length: ${audio.size - range}\r\n" + contentRange + "Connection: close\r\n\r\n").toByteArray())
-                                    var offset = range.toInt()
-                                    while (offset < audio.size) {
-                                        val size = minOf(4096, audio.size - offset)
-                                        output.write(audio, offset, size); output.flush()
-                                        offset += size
-                                        Thread.sleep(25)
-                                    }
+                                    val active = activeTransfers.incrementAndGet()
+                                    peakTransfers.updateAndGet { maxOf(it, active) }
+                                    try {
+                                        transferGate?.await(25, TimeUnit.SECONDS)
+                                        val status = if (range > 0) 206 else 200
+                                        val end = minOf(payload.size.toLong(), range + maxRangeBytes).toInt()
+                                        val contentRange = if (range > 0) "Content-Range: bytes $range-${end - 1}/${payload.size}\r\n" else ""
+                                        output.write(("HTTP/1.1 $status OK\r\nContent-Type: audio/wav\r\n" +
+                                            "Content-Length: ${end - range}\r\n" + contentRange + "Connection: close\r\n\r\n").toByteArray())
+                                        var offset = range.toInt()
+                                        while (offset < end) {
+                                            val size = minOf(4096, end - offset)
+                                            output.write(payload, offset, size); output.flush()
+                                            offset += size
+                                            if (offset == 160 * 1024) midwayGate?.await(15, TimeUnit.SECONDS)
+                                            if (offset < payload.size) Thread.sleep(chunkDelayMs)
+                                        }
+                                    } finally { activeTransfers.decrementAndGet() }
                                 }
                             }
                         }

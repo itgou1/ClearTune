@@ -15,12 +15,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
-import androidx.compose.material.icons.rounded.Album
-import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cleartune.core.model.DownloadState
 import com.cleartune.core.model.Song
@@ -57,17 +52,13 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.automirrored.rounded.Label
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -79,6 +70,7 @@ import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -91,9 +83,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
@@ -290,13 +280,6 @@ internal fun NowPlayingScreen(
     var showMoreActions by remember(song?.id) { mutableStateOf(false) }
     var playlistSong by remember { mutableStateOf<Song?>(null) }
     val library by musicViewModel.libraryState.collectAsStateWithLifecycle()
-    val playlistSubmission by musicViewModel.playlistSongAddState.collectAsStateWithLifecycle()
-    LaunchedEffect(playlistSong, playlistSubmission.completed) {
-        if (playlistSong != null && playlistSubmission.completed) {
-            playlistSong = null
-            musicViewModel.resetPlaylistSongAddState()
-        }
-    }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -368,7 +351,11 @@ internal fun NowPlayingScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .clickable { showLyrics = !showLyrics },
+                        // Switching the content provides feedback without tinting the whole tap target.
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { showLyrics = !showLyrics },
                     contentAlignment = Alignment.Center,
                 ) {
                     val heroState = PlayerHeroState(
@@ -555,127 +542,33 @@ internal fun NowPlayingScreen(
         }
     }
     if (showDetails && song != null) {
-        AlertDialog(
-            onDismissRequest = { showDetails = false },
-            title = { Text(stringResource(R.string.song_details)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(song.title, style = MaterialTheme.typography.titleMedium)
-                    song.displayArtistName()?.let { Text(stringResource(R.string.song_detail_artist, it)) }
-                    song.displayAlbumName()?.let { Text(stringResource(R.string.song_detail_album, it)) }
-                    Text(stringResource(R.string.song_detail_duration, formatTime(song.durationSeconds * 1_000)))
-                    Text(
-                        stringResource(
-                            R.string.song_detail_format,
-                            listOfNotNull(
-                                song.suffix?.uppercase(),
-                                song.bitRate?.let { "$it kbps" },
-                            ).joinToString(" · ").ifBlank { stringResource(R.string.unknown_format) },
-                        ),
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showDetails = false }) {
-                    Text(stringResource(R.string.close_action))
-                }
-            },
-        )
-    }
-    if (showMoreActions && song != null) {
-        ModalBottomSheet(
-            onDismissRequest = { showMoreActions = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        ) {
-          Column(Modifier.verticalScroll(rememberScrollState())) {
-            Text(
-                text = stringResource(R.string.more_actions),
-                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold,
-            )
-            ListItem(
-                headlineContent = { Text(stringResource(R.string.add_to_playlist)) },
-                leadingContent = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null) },
-                modifier = Modifier.clickable {
-                    showMoreActions = false
-                    musicViewModel.resetPlaylistSongAddState()
-                    musicViewModel.refreshPlaylists()
-                    playlistSong = song
-                },
-            )
-            ListItem(
-                headlineContent = { Text("查看专辑", color = MaterialTheme.colorScheme.onSurface.copy(
-                    alpha = if (song.albumId.isNullOrBlank()) 0.38f else 1f,
-                )) },
-                supportingContent = { Text(if (song.albumId.isNullOrBlank()) "暂无可访问的专辑信息"
-                    else song.displayAlbumName() ?: "查看所属专辑") },
-                leadingContent = { Icon(Icons.Rounded.Album, contentDescription = null) },
-                modifier = Modifier.clickable(enabled = !song.albumId.isNullOrBlank()) {
-                    song.albumId?.let { showMoreActions = false; onAlbum(it) }
-                },
-            )
-            ListItem(
-                headlineContent = { Text("查看歌手", color = MaterialTheme.colorScheme.onSurface.copy(
-                    alpha = if (song.artistId.isNullOrBlank()) 0.38f else 1f,
-                )) },
-                supportingContent = { Text(if (song.artistId.isNullOrBlank()) "暂无可访问的歌手信息"
-                    else song.displayArtistName() ?: "查看所属歌手") },
-                leadingContent = { Icon(Icons.Rounded.Person, contentDescription = null) },
-                modifier = Modifier.clickable(enabled = !song.artistId.isNullOrBlank()) {
-                    song.artistId?.let { showMoreActions = false; onArtist(it) }
-                },
-            )
-            ListItem(
-                headlineContent = { Text(when (downloadState) {
-                    DownloadState.COMPLETED -> "已下载"
-                    DownloadState.DOWNLOADING -> "下载中"
-                    DownloadState.QUEUED -> "等待下载"
-                    DownloadState.PAUSED -> "继续下载"
-                    DownloadState.FAILED -> "重试下载"
-                    null -> "下载歌曲"
-                }) },
-                leadingContent = { Icon(Icons.Rounded.Download, contentDescription = null) },
-                modifier = Modifier.clickable(enabled = downloadState !in setOf(
-                    DownloadState.COMPLETED, DownloadState.DOWNLOADING, DownloadState.QUEUED,
-                )) {
-                    onDownload(song)
-                    showMoreActions = false
-                },
-            )
-            ListItem(
-                headlineContent = { Text("分享歌曲") },
-                leadingContent = { Icon(Icons.Rounded.Share, contentDescription = null) },
-                modifier = Modifier.clickable { showMoreActions = false; onShare(song) },
-            )
-            ListItem(
-                headlineContent = { Text("音乐标签") },
-                leadingContent = { Icon(Icons.AutoMirrored.Rounded.Label, contentDescription = null) },
-                modifier = Modifier.clickable { showMoreActions = false; musicTagActions.open(song) },
-            )
-            ListItem(
-                headlineContent = { Text(stringResource(R.string.song_details)) },
-                leadingContent = { Icon(Icons.Rounded.Info, contentDescription = null) },
-                modifier = Modifier.clickable {
-                    showMoreActions = false
-                    showDetails = true
-                },
-            )
-            Spacer(Modifier.height(24.dp))
-          }
+        SongDetailsDialog(song, { showDetails = false }) { modifier ->
+            CoverArt(song.displayCoverArtId(), song.title, musicViewModel, modifier, fallbackSeed = song.albumId ?: song.id)
         }
     }
-    playlistSong?.let { target ->
-        BatchPlaylistSheet(
-            playlists = library.playlists,
-            count = 1,
-            busy = playlistSubmission.isAdding,
-            error = playlistSubmission.errorMessage,
-            onSelect = { musicViewModel.addPlaylistSongs(it, listOf(target.id)) },
-            onCreate = { musicViewModel.createPlaylistWithSongs(it, listOf(target.id)) },
-            onDismiss = { playlistSong = null; musicViewModel.resetPlaylistSongAddState() },
-            cover = { playlist -> CoverArt(playlist.coverArtId, playlist.name, musicViewModel, Modifier.size(40.dp)) },
+    if (showMoreActions && song != null) {
+        PlayerMoreSheet(
+            song = song,
+            downloadState = downloadState,
+            onDismiss = { showMoreActions = false },
+            artwork = { modifier ->
+                CoverArt(displayCoverArtId, song.title, musicViewModel, modifier, fallbackSeed = song.id)
+            },
+            onAddToPlaylist = {
+                showMoreActions = false
+                musicViewModel.resetPlaylistSongAddState()
+                playlistSong = song
+            },
+            onDownload = { onDownload(song); showMoreActions = false },
+            onShare = { showMoreActions = false; onShare(song) },
+            onAlbum = { showMoreActions = false; onAlbum(it) },
+            onArtist = { showMoreActions = false; onArtist(it) },
+            onEditTags = { showMoreActions = false; musicTagActions.open(song) },
+            onDetails = { showMoreActions = false; showDetails = true },
         )
+    }
+    playlistSong?.let { target ->
+        SingleSongPlaylistSheet(target, library.playlists, musicViewModel) { playlistSong = null }
     }
 }
 
@@ -1103,6 +996,20 @@ internal fun LyricsScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun QueueMenuButton(label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    androidx.compose.material3.TooltipBox(
+        positionProvider = androidx.compose.material3.TooltipDefaults.rememberTooltipPositionProvider(androidx.compose.material3.TooltipAnchorPosition.Above),
+        tooltip = { PlainTooltip { Text(label) } },
+        state = androidx.compose.material3.rememberTooltipState(),
+    ) {
+        IconButton(onClick = onClick, modifier = modifier) {
+            Icon(Icons.Rounded.MoreVert, contentDescription = label)
+        }
+    }
+}
+
 @Composable
 private fun QueueSongActions(
     song: Song,
@@ -1115,10 +1022,7 @@ private fun QueueSongActions(
 ) {
     var expanded by remember(song.id) { mutableStateOf(false) }
     Box {
-        IconButton(onClick = { expanded = true }, modifier = Modifier.size(40.dp)) {
-            Icon(Icons.Rounded.MoreVert, contentDescription = stringResource(R.string.more_actions),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
+        QueueMenuButton(stringResource(R.string.song_actions_for, song.title), { expanded = true }, Modifier.size(40.dp))
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             if (!isCurrent) DropdownMenuItem(
                 text = { Text(stringResource(R.string.play_next)) },
@@ -1163,26 +1067,10 @@ internal fun QueueScreen(
     onBrowseLibrary: () -> Unit,
 ) {
     val library by musicViewModel.libraryState.collectAsStateWithLifecycle()
-    val playlistSubmission by musicViewModel.playlistSongAddState.collectAsStateWithLifecycle()
     var playlistSong by remember { mutableStateOf<Song?>(null) }
     var detailsSong by remember { mutableStateOf<Song?>(null) }
-    LaunchedEffect(playlistSong, playlistSubmission.completed) {
-        if (playlistSong != null && playlistSubmission.completed) {
-            playlistSong = null
-            musicViewModel.resetPlaylistSongAddState()
-        }
-    }
     playlistSong?.let { target ->
-        BatchPlaylistSheet(
-            playlists = library.playlists,
-            count = 1,
-            busy = playlistSubmission.isAdding,
-            error = playlistSubmission.errorMessage,
-            onSelect = { musicViewModel.addPlaylistSongs(it, listOf(target.id)) },
-            onCreate = { musicViewModel.createPlaylistWithSongs(it, listOf(target.id)) },
-            onDismiss = { playlistSong = null; musicViewModel.resetPlaylistSongAddState() },
-            cover = { playlist -> CoverArt(playlist.coverArtId, playlist.name, musicViewModel, Modifier.size(40.dp)) },
-        )
+        SingleSongPlaylistSheet(target, library.playlists, musicViewModel) { playlistSong = null }
     }
     detailsSong?.let { target ->
         SongDetailsDialog(song = target, onDismiss = { detailsSong = null }) { modifier ->
@@ -1241,9 +1129,7 @@ internal fun QueueScreen(
                 onBack = onBack,
                 actions = {
                     Box {
-                        IconButton(onClick = { showMenu = true }) {
-                            Icon(Icons.Rounded.MoreVert, contentDescription = stringResource(R.string.more_actions))
-                        }
+                        QueueMenuButton(stringResource(R.string.queue_actions), { showMenu = true })
                         DropdownMenu(
                             expanded = showMenu,
                             onDismissRequest = { showMenu = false },
@@ -1435,7 +1321,6 @@ internal fun QueueScreen(
                                         onPlayNext = { playerViewModel.playNext(actionSong) },
                                         onAddToPlaylist = {
                                             musicViewModel.resetPlaylistSongAddState()
-                                            musicViewModel.refreshPlaylists()
                                             playlistSong = actionSong
                                         },
                                         onToggleLike = { musicViewModel.setSongFavorite(actionSong, actionSong.starredAt == null) },

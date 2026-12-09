@@ -215,6 +215,15 @@ class MusicViewModel @Inject constructor(
     val genres: StateFlow<List<String>> = _genres.asStateFlow()
     private val _folderState = MutableStateFlow(FolderUiState())
     val folderState: StateFlow<FolderUiState> = _folderState.asStateFlow()
+    internal val usesLocalFolders = repository.usesLocalFolders
+    private val localLocation = MutableStateFlow<FolderLocation?>(null)
+    private val localTree = combine(repository.indexedLibraries, repository.songs) { libraries, songs ->
+        withContext(Dispatchers.Default) { LocalFolderTree(libraries, songs) }
+    }
+    internal val localFolderPage = combine(localTree, localLocation) { tree, location -> tree.page(location) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    internal fun navigateFolder(location: FolderLocation?) { localLocation.value = location }
     private val _lyricsState = MutableStateFlow(LyricsUiState())
     private var lyricsJob: Job? = null
     private var lyricsSongId: String? = null
@@ -324,6 +333,9 @@ class MusicViewModel @Inject constructor(
     }
 
     fun refreshFolders() {
+        // The full refresh already includes the index. Room can display the old tree meanwhile.
+        if (usesLocalFolders && (fullRefreshJob?.isActive == true || _folderState.value.loading ||
+                foldersRefreshedAt != 0L)) return
         val now = System.currentTimeMillis()
         if (_folderState.value.roots.isNotEmpty() && now - foldersRefreshedAt < DETAIL_REFRESH_MAX_AGE_MS) return
         viewModelScope.launch { refreshFoldersNow(showStage = false) }
@@ -344,6 +356,13 @@ class MusicViewModel @Inject constructor(
 
     private suspend fun refreshFoldersNow(showStage: Boolean) {
         if (showStage) syncStage.value = LibrarySyncStage.FOLDERS
+        if (usesLocalFolders) {
+            _folderState.update { it.copy(loading = true, errorMessage = null) }
+            val error = repository.updateFolderIndex(force = showStage)
+            foldersRefreshedAt = System.currentTimeMillis()
+            _folderState.update { it.copy(loading = false, errorMessage = error) }
+            return
+        }
         _folderState.update {
             it.copy(loading = true, errorMessage = null, physicalBrowseUnsupported = false)
         }
@@ -684,7 +703,9 @@ class MusicViewModel @Inject constructor(
                 } else {
                     _actionMessage.value = when {
                         result.refreshError != null -> "添加请求已提交，暂时无法确认是否保存，请刷新歌单查看"
+                        result.addedCount == 0 && songIds.size == 1 -> "歌曲已在歌单中"
                         result.addedCount == 0 -> "所选歌曲已在歌单中"
+                        songIds.size == 1 -> "已添加到歌单"
                         result.skippedCount > 0 -> "已添加 ${result.addedCount} 首，跳过 ${result.skippedCount} 首重复歌曲"
                         else -> "已添加 ${result.addedCount} 首歌曲到歌单"
                     }

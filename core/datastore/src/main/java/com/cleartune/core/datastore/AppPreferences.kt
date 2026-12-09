@@ -61,6 +61,11 @@ val DEFAULT_EQUALIZER_LEVELS_DB = listOf(2, 2, 1, 1, 0, 0, 1, 1, 2, 2)
 const val DEFAULT_PLAYBACK_CACHE_SIZE_MB = 512
 val PLAYBACK_CACHE_SIZE_OPTIONS_MB = listOf(512, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768)
 
+enum class CacheCapacityMode { PRESET, CUSTOM_MB, CUSTOM_GB }
+
+private fun inferredCapacityMode(sizeMb: Int) =
+    if (sizeMb in PLAYBACK_CACHE_SIZE_OPTIONS_MB) CacheCapacityMode.PRESET else CacheCapacityMode.CUSTOM_MB
+
 fun normalizedPlaybackCacheSizeMb(value: Int?): Int =
     value?.takeIf { it in 512..32_768 } ?: DEFAULT_PLAYBACK_CACHE_SIZE_MB
 
@@ -74,6 +79,7 @@ data class AppSettings(
     val checkUpdates: Boolean = true,
     val favoriteSongSort: String = DEFAULT_FAVORITE_SONG_SORT,
     val keepScreenOnForLyrics: Boolean = true,
+    val cacheCapacityMode: CacheCapacityMode = inferredCapacityMode(playbackCacheSizeMb),
 )
 
 const val DEFAULT_FAVORITE_SONG_SORT = "TITLE"
@@ -117,6 +123,8 @@ class AppPreferences(private val context: Context) {
         }
 
     val settings: Flow<AppSettings> = context.appSettingsDataStore.data.map { preferences ->
+        val sizeMb = normalizedPlaybackCacheSizeMb(preferences[PLAYBACK_CACHE_SIZE_MB])
+        val mode = CacheCapacityMode.entries.find { it.name == preferences[CACHE_CAPACITY_MODE] }
         AppSettings(
             themeMode = preferences[THEME]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
                 ?: ThemeMode.SYSTEM,
@@ -129,7 +137,8 @@ class AppPreferences(private val context: Context) {
                 customLevelsDb = decodeEqualizerLevels(preferences[EQUALIZER_CUSTOM_LEVELS]),
             ),
             wifiOnlyDownloads = preferences[WIFI_ONLY] ?: true,
-            playbackCacheSizeMb = normalizedPlaybackCacheSizeMb(preferences[PLAYBACK_CACHE_SIZE_MB]),
+            playbackCacheSizeMb = sizeMb,
+            cacheCapacityMode = mode ?: inferredCapacityMode(sizeMb),
             mobileAudioQuality = preferences[MOBILE_AUDIO_QUALITY]
                 ?.let { runCatching { MobileAudioQuality.valueOf(it) }.getOrNull() }
                 ?: MobileAudioQuality.fromLegacyBitRate(preferences[MOBILE_BIT_RATE]),
@@ -150,8 +159,11 @@ class AppPreferences(private val context: Context) {
         it[EQUALIZER_CUSTOM_LEVELS] = value.sanitizedEqualizerLevels().joinToString(EQUALIZER_SEPARATOR)
     }
     suspend fun setWifiOnlyDownloads(value: Boolean) = edit { it[WIFI_ONLY] = value }
-    suspend fun setPlaybackCacheSizeMb(value: Int) = edit {
-        it[PLAYBACK_CACHE_SIZE_MB] = normalizedPlaybackCacheSizeMb(value)
+    suspend fun setPlaybackCacheSizeMb(value: Int, mode: CacheCapacityMode = inferredCapacityMode(normalizedPlaybackCacheSizeMb(value))) = edit {
+        val size = normalizedPlaybackCacheSizeMb(value)
+        require(mode != CacheCapacityMode.PRESET || size in PLAYBACK_CACHE_SIZE_OPTIONS_MB)
+        it[PLAYBACK_CACHE_SIZE_MB] = size
+        it[CACHE_CAPACITY_MODE] = mode.name
     }
     suspend fun setMobileAudioQuality(value: MobileAudioQuality) = edit {
         it[MOBILE_AUDIO_QUALITY] = value.name
@@ -244,6 +256,7 @@ class AppPreferences(private val context: Context) {
         val EQUALIZER_PRESET = stringPreferencesKey("equalizer_preset")
         val EQUALIZER_CUSTOM_LEVELS = stringPreferencesKey("equalizer_custom_levels")
         val WIFI_ONLY = booleanPreferencesKey("wifi_only_downloads")
+        val CACHE_CAPACITY_MODE = stringPreferencesKey("cache_capacity_mode")
         val PLAYBACK_CACHE_SIZE_MB = intPreferencesKey("playback_cache_size_mb")
         val MOBILE_BIT_RATE = intPreferencesKey("mobile_bit_rate")
         val MOBILE_AUDIO_QUALITY = stringPreferencesKey("mobile_audio_quality")

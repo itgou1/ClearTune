@@ -113,11 +113,18 @@ object ArtworkCache {
     private fun temporaryDirectories(context: Context): List<File> =
         listOf("image_cache", "coil_image_cache").map { File(context.cacheDir, it).canonicalFile }.filter { it.isDirectory }
 
+    private fun disposableDirectories(context: Context, managed: File?) =
+        temporaryDirectories(context).filter { dir ->
+            managed == null || (!managed.toPath().startsWith(dir.toPath()) && !dir.toPath().startsWith(managed.toPath()))
+        }
+
     fun temporarySize(context: Context): Long {
-        val managed = context.imageLoader.diskCache?.directory?.toFile()?.canonicalFile
-        val directories = (temporaryDirectories(context) + listOfNotNull(managed)).distinct()
-        return directories.filter { child -> directories.none { it != child && child.toPath().startsWith(it.toPath()) } }
-            .sumOf { dir -> dir.walkTopDown().filter { it.isFile }.sumOf { it.length() } }
+        val disk = context.imageLoader.diskCache
+        // Coil reports entry bytes, excluding its persistent journal.
+        val legacy = disposableDirectories(context, disk?.directory?.toFile()?.canonicalFile)
+        return (disk?.size ?: 0L) + legacy.sumOf { dir ->
+            dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        }
     }
 
     suspend fun clearTemporary(context: Context): Boolean = withContext(Dispatchers.IO) {
@@ -131,9 +138,8 @@ object ArtworkCache {
         val managed = loader.diskCache?.directory?.toFile()?.canonicalFile
         // Only delete known disposable image directories. Share/export/active worker
         // files must not be swept merely because they live under cacheDir.
-        temporaryDirectories(context).forEach { path ->
-            val containsManaged = managed != null && managed.toPath().startsWith(path.toPath())
-            if (!containsManaged && !path.deleteRecursively()) success = false
+        disposableDirectories(context, managed).forEach { path ->
+            if (!path.deleteRecursively()) success = false
         }
         changes.update { it + 1 }
         success

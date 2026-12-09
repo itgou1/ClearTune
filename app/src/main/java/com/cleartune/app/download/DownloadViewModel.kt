@@ -36,7 +36,11 @@ class DownloadViewModel @Inject constructor(
     fun retry(item: DownloadItem, song: Song) = action {
         downloadEnqueueMessage(repository.retry(item, song))?.let { _messages.emit(it) }
     }
-    fun delete(item: DownloadItem) = action { repository.delete(item) }
+
+    fun delete(item: DownloadItem) = action {
+        try { repository.delete(item) }
+        catch (error: IllegalStateException) { _messages.emit(error.message ?: "移除未完成，请重试") }
+    }
 
     private fun action(block: suspend () -> Unit) = viewModelScope.launch {
         try { block() } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled
@@ -48,5 +52,6 @@ internal fun downloadEnqueueMessage(result: DownloadEnqueueResult): String? = bu
     if (result.queuedCount > 0) add("已加入 ${result.queuedCount} 首歌曲到下载队列" +
         if (result.waitingForWifi) "，等待非计费 Wi-Fi 网络" else "")
     if (result.alreadyDownloadedCount > 0) add("已跳过 ${result.alreadyDownloadedCount} 首已下载歌曲")
+    if (result.alreadyQueuedCount > 0) add("${result.alreadyQueuedCount} 首歌曲已在下载队列中")
     if (result.failedCount > 0) add("${result.failedCount} 个任务提交失败，请在下载列表重试")
 }.takeIf { it.isNotEmpty() }?.joinToString("；")

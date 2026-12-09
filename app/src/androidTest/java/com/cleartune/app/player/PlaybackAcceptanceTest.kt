@@ -6,6 +6,8 @@ import android.os.ParcelFileDescriptor
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
@@ -18,6 +20,9 @@ import com.cleartune.app.auth.AuthUiState
 import com.cleartune.app.auth.AuthViewModel
 import com.cleartune.app.download.DownloadViewModel
 import com.cleartune.app.library.MusicViewModel
+import com.cleartune.app.library.DetailKind
+import com.cleartune.app.library.DetailTarget
+import com.cleartune.app.library.DetailViewModel
 import com.cleartune.core.database.DatabaseFactory
 import com.cleartune.core.datastore.AppPreferences
 import com.cleartune.core.datastore.CredentialsStore
@@ -96,6 +101,34 @@ class PlaybackAcceptanceTest {
         // The visible play button must actually retry a failed preparation.
         instrumentation.runOnMainSync { player.togglePlayPause() }
         awaitPlaying()
+    }
+
+    @Test fun serverPlaylistKeepsDuplicatesWhileRestoredAndNewPlaybackQueuesAreUnique() = connected(duplicateFixture = true) { server ->
+        // The fresh account starts with a remote queue A,B,A,C,A paused at C.
+        await("remote queue restored") { player.state.value.currentSong?.id == "accept-2" }
+        val restored = player.state.value
+        assertEquals(listOf("accept-0", "accept-1", "accept-2"), restored.queue.map { it.id })
+        assertEquals(2, restored.currentIndex)
+        assertEquals(4_000L, restored.positionMs)
+        assertFalse(server.requests.any { it.contains("/stream") })
+
+        lateinit var detail: DetailViewModel
+        instrumentation.runOnMainSync { detail = music.createDetailViewModel(DetailTarget(DetailKind.PLAYLIST, "duplicates")) }
+        val original = listOf("accept-0", "accept-1", "accept-0")
+        await("unmodified playlist") { detail.state.value.songs.map { it.id } == original }
+        instrumentation.runOnMainSync { player.play(detail.state.value.songs, 2) }
+        awaitPlaying("accept-0")
+        assertEquals(original.take(2), player.state.value.queue.map { it.id })
+        assertEquals(0, player.state.value.currentIndex)
+        ui.onNodeWithText(context.getString(R.string.now_playing_compact, detail.state.value.songs.last().title)).performClick()
+        ui.onNodeWithContentDescription(context.getString(R.string.play_queue)).performClick()
+        ui.onAllNodesWithContentDescription(context.getString(R.string.drag_to_reorder)).assertCountEquals(2)
+        instrumentation.runOnMainSync { player.next() }
+        awaitPlaying("accept-1")
+        instrumentation.runOnMainSync { player.previous() }
+        awaitPlaying("accept-0")
+        assertEquals(original, detail.state.value.songs.map { it.id })
+        assertFalse(server.requests.any { it.contains("updatePlaylist") })
     }
 
     @Test fun selectingTheCurrentSongDoesNotRestartOrReplaceItsQueue() = connected { _ ->
@@ -274,7 +307,8 @@ class PlaybackAcceptanceTest {
                 }
             }
             val songs = music.libraryState.value.songs
-            instrumentation.runOnMainSync { downloads.download(songs); player.play(songs, 1) }
+            val source = listOf(songs[0], songs[0], songs[1], songs[2], songs[1])
+            instrumentation.runOnMainSync { downloads.download(songs); player.play(source, 4) }
             await("three completed downloads", 45_000) {
                 downloads.downloads.value.count { it.state == DownloadState.COMPLETED } == 3
             }
@@ -300,6 +334,8 @@ class PlaybackAcceptanceTest {
         assertTrue((auth.state.value as AuthUiState.Connected).restoredOffline)
         models()
         await("restored queue") { player.state.value.queue.size == 3 }
+        assertEquals(listOf("accept-0", "accept-1", "accept-2"), player.state.value.queue.map { it.id })
+        assertEquals(1, player.state.value.currentIndex)
         assertEquals("accept-1", player.state.value.currentSong?.id)
         assertTrue("Saved position must survive process death", player.state.value.positionMs >= 3_500)
         assertEquals(PlaybackMode.REPEAT_ALL, player.state.value.mode)
@@ -318,8 +354,8 @@ class PlaybackAcceptanceTest {
         File(context.filesDir, "playback-acceptance-cold-start").delete()
     }
 
-    private fun connected(block: (AcceptanceAudioServer) -> Unit) {
-        val server = AcceptanceAudioServer()
+    private fun connected(duplicateFixture: Boolean = false, block: (AcceptanceAudioServer) -> Unit) {
+        val server = AcceptanceAudioServer(duplicateFixture)
         try { connect(server); block(server) } finally {
             server.online = true
             shell("input keyevent KEYCODE_WAKEUP")
@@ -427,7 +463,7 @@ class DeferredQueueRestoreTest {
     }
 }
 
-private class AcceptanceAudioServer {
+private class AcceptanceAudioServer(duplicateFixture: Boolean = false) {
     private val server = ServerSocket(0)
     val url = "http://127.0.0.1:${server.localPort}/"
     @Volatile var online = true
@@ -438,10 +474,15 @@ private class AcceptanceAudioServer {
         putInt(16); putShort(1); putShort(1); putInt(16_000); putInt(32_000)
         putShort(2); putShort(16); put("data".toByteArray()); putInt(384_000)
     }.array()
-    private val songs = (0..2).joinToString(",") {
+    private val songEntries = (0..2).map {
         """{"id":"accept-$it","title":"Acceptance $it","artist":"Test Artist","album":"Test Album","albumId":"test-album","duration":12,"suffix":"wav","size":${audio.size},"track":${it + 1}}"""
     }
-    private val json = """{"subsonic-response":{"status":"ok","version":"1.16.1","type":"test","albumList2":{"album":[]},"artists":{"index":[]},"playlists":{"playlist":[]},"searchResult3":{"song":[$songs]},"starred2":{"song":[]},"genres":{"genre":[]},"musicFolders":{"musicFolder":[]},"playQueue":{"entry":[]}}}""".toByteArray()
+    private fun entries(vararg indexes: Int) = indexes.joinToString(",") { songEntries[it] }
+    private val playQueue = if (duplicateFixture)
+        """{"entry":[${entries(0,1,0,2,0)}],"current":"accept-2","position":4000,"changed":"2099-01-01T00:00:00Z"}"""
+        else """{"entry":[]}"""
+    private val json = """{"subsonic-response":{"status":"ok","version":"1.16.1","type":"test","albumList2":{"album":[]},"artists":{"index":[]},"playlists":{"playlist":[]},"searchResult3":{"song":[${entries(0,1,2)}]},"starred2":{"song":[]},"genres":{"genre":[]},"musicFolders":{"musicFolder":[]},"playQueue":$playQueue}}""".toByteArray()
+    private val playlistJson = """{"subsonic-response":{"status":"ok","version":"1.16.1","playlist":{"id":"duplicates","name":"Duplicates","songCount":3,"entry":[${entries(0,1,0)}]}}}""".toByteArray()
     init {
         thread(isDaemon = true) {
             while (!server.isClosed) {
@@ -462,7 +503,11 @@ private class AcceptanceAudioServer {
                             }
                             if (!online) return@thread
                             val isAudio = request.contains("/stream") || request.contains("/download")
-                            val bytes = if (isAudio) audio else json
+                            val bytes = when {
+                                isAudio -> audio
+                                duplicateFixture && request.contains("/getPlaylist.view") -> playlistJson
+                                else -> json
+                            }
                             val from = if (isAudio) range.coerceAtMost(bytes.size) else 0
                             val status = if (from > 0) "206 Partial Content" else "200 OK"
                             val type = if (isAudio) "audio/wav" else "application/json"

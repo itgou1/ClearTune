@@ -19,11 +19,14 @@ import androidx.room.RoomDatabase
         SearchDocumentEntity::class,
         LyricsCacheEntity::class,
         LyricLineEntity::class,
+        FolderLibraryEntity::class,
+        FolderPathEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = true,
 )
 abstract class ClearTuneDatabase : RoomDatabase() {
+    abstract fun folderIndexDao(): FolderIndexDao
     abstract fun mediaDao(): MediaDao
     abstract fun queueDao(): QueueDao
     abstract fun downloadDao(): DownloadDao

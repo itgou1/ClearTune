@@ -40,4 +40,7 @@ class DownloadStatusPolicyTest {
         val downloading = row.copy(state = "DOWNLOADING")
         assertNull(status(WorkInfo.State.RUNNING, downloading))
     }
+    @Test fun workerWaitingForATransferSlotStaysQueued() {
+        assertNull(status(WorkInfo.State.RUNNING, row))
+    }
 }

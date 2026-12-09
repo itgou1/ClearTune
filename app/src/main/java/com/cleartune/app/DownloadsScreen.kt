@@ -1,6 +1,5 @@
 package com.cleartune.app
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -11,18 +10,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.OfflineBolt
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -31,13 +26,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.cleartune.app.download.DownloadViewModel
+import com.cleartune.app.download.DownloadWorker
 import com.cleartune.core.model.DownloadItem
 import com.cleartune.core.model.DownloadState
 import com.cleartune.core.model.Song
@@ -47,29 +41,43 @@ import com.cleartune.core.model.Song
 internal fun DownloadsScreen(
     downloads: List<DownloadItem>,
     songs: List<Song>,
-    viewModel: DownloadViewModel,
+    showTasks: Boolean,
+    onSelectTasks: (Boolean) -> Unit,
+    onPause: (DownloadItem) -> Unit,
+    onRetry: (DownloadItem, Song) -> Unit,
+    onDelete: (DownloadItem) -> Unit,
     onBack: () -> Unit,
-    onPlay: (List<Song>, Int) -> Unit,
     onBrowseLibrary: () -> Unit,
 ) {
-    var devicePage by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
-    if (devicePage) { DeviceDownloadsScreen { devicePage = false }; return }
-    val songsById = songs.associateBy(Song::id)
-    var pendingDelete by remember { mutableStateOf<DownloadItem?>(null) }
+    val tabs: @Composable (Boolean) -> Unit = { enabled ->
+        PrimaryTabRow(selectedTabIndex = if (showTasks) 1 else 0) {
+            Tab(selected = !showTasks, onClick = { onSelectTasks(false) }, enabled = enabled,
+                text = { Text(stringResource(R.string.menu_download_complete)) })
+            Tab(selected = showTasks, onClick = { onSelectTasks(true) }, enabled = enabled,
+                text = { Text(stringResource(R.string.download_tasks)) })
+        }
+    }
+    if (!showTasks) {
+        DeviceDownloadsScreen(title = R.string.my_downloads, tabs = tabs, onBack = onBack)
+        return
+    }
+    val tasks = downloads.filter { it.state != DownloadState.COMPLETED }
+    val songsById = remember(songs) { songs.associateBy(Song::id) }
+    var pendingDeleteId by remember { mutableStateOf<String?>(null) }
     Scaffold(
         topBar = {
             Column {
-                ClearTuneTopAppBar(title = stringResource(R.string.downloads), onBack = onBack)
-                TextButton(onClick = { devicePage = true }) { Text(stringResource(R.string.device_downloads)) }
+                ClearTuneTopAppBar(title = stringResource(R.string.my_downloads), onBack = onBack)
+                tabs(true)
             }
         },
     ) { padding ->
-        if (downloads.isEmpty()) {
+        if (tasks.isEmpty()) {
             ClearTuneEmptyState(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding),
-                title = stringResource(R.string.downloads),
+                title = stringResource(R.string.my_no_download_tasks),
                 description = stringResource(R.string.no_downloads),
                 icon = Icons.Rounded.Download,
                 action = stringResource(R.string.browse_library),
@@ -81,7 +89,14 @@ internal fun DownloadsScreen(
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                items(downloads, key = DownloadItem::requestId) { item ->
+                item(key = "download-limit") {
+                    Text(
+                        stringResource(R.string.download_concurrency_limit, DownloadWorker.MAX_CONCURRENT_DOWNLOADS),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                items(tasks, key = { "song:${it.songId}" }) { item ->
                     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                         val song = songsById[item.songId]
                         Column(
@@ -128,37 +143,22 @@ internal fun DownloadsScreen(
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 when (item.state) {
                                     DownloadState.QUEUED, DownloadState.DOWNLOADING -> {
-                                        TextButton(onClick = { viewModel.pause(item) }) {
+                                        TextButton(onClick = { onPause(item) }) {
                                             Text(stringResource(R.string.download_pause))
                                         }
                                     }
                                     DownloadState.PAUSED, DownloadState.FAILED -> {
                                         song?.let {
-                                            TextButton(onClick = { viewModel.retry(item, it) }) {
-                                                Text(stringResource(R.string.download_continue))
+                                            TextButton(onClick = { onRetry(item, it) }) {
+                                                Text(stringResource(if (item.state == DownloadState.FAILED) R.string.retry_action else R.string.download_continue))
                                             }
                                         }
                                     }
-                                    DownloadState.COMPLETED -> {
-                                        song?.let {
-                                            TextButton(onClick = { onPlay(listOf(it), 0) }) {
-                                                Text(stringResource(R.string.play_action))
-                                            }
-                                        }
-                                    }
+                                    DownloadState.COMPLETED -> Unit
                                 }
-                                TextButton(onClick = { pendingDelete = item }) {
-                                    Text(
-                                        stringResource(
-                                            when (item.state) {
-                                                DownloadState.QUEUED, DownloadState.DOWNLOADING ->
-                                                    R.string.cancel_download_task
-                                                DownloadState.PAUSED, DownloadState.FAILED ->
-                                                    R.string.remove_download_task
-                                                DownloadState.COMPLETED -> R.string.delete_downloaded_file
-                                            },
-                                        ),
-                                    )
+                                TextButton(onClick = { pendingDeleteId = item.requestId }) {
+                                    val active = item.state == DownloadState.QUEUED || item.state == DownloadState.DOWNLOADING
+                                    Text(stringResource(if (active) R.string.cancel_download_task else R.string.remove_download_task))
                                 }
                             }
                         }
@@ -167,107 +167,30 @@ internal fun DownloadsScreen(
             }
         }
     }
-    pendingDelete?.let { item ->
-        val completed = item.state == DownloadState.COMPLETED
+    tasks.firstOrNull { it.requestId == pendingDeleteId }?.let { item ->
+        val active = item.state == DownloadState.QUEUED || item.state == DownloadState.DOWNLOADING
         AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            title = {
-                Text(
-                    stringResource(
-                        if (completed) R.string.delete_download_question else R.string.cancel_download_question,
-                    ),
-                )
-            },
-            text = {
-                Text(
-                    stringResource(
-                        if (completed) R.string.delete_download_explanation
-                        else R.string.cancel_download_explanation,
-                    ),
-                )
-            },
+            onDismissRequest = { pendingDeleteId = null },
+            title = { Text(stringResource(if (active) R.string.cancel_download_question else R.string.remove_download_question)) },
+            text = { Text(stringResource(R.string.cancel_download_explanation)) },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        viewModel.delete(item)
-                        pendingDelete = null
+                        onDelete(item)
+                        pendingDeleteId = null
                     },
                 ) {
                     Text(
-                        stringResource(if (completed) R.string.delete_action else R.string.confirm_cancel_action),
+                        stringResource(if (active) R.string.confirm_cancel_action else R.string.remove_download_task),
                     )
                 }
             },
             dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) {
+                TextButton(onClick = { pendingDeleteId = null }) {
                     Text(stringResource(R.string.cancel_action))
                 }
             },
         )
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun OfflineMusicScreen(
-    downloads: List<DownloadItem>,
-    songs: List<Song>,
-    onBack: () -> Unit,
-    onPlay: (List<Song>, Int) -> Unit,
-    onBrowseLibrary: () -> Unit,
-) {
-    val completedIds = downloads
-        .filter { it.state == DownloadState.COMPLETED }
-        .map(DownloadItem::songId)
-        .toSet()
-    val offlineSongs = songs.filter { it.id in completedIds }
-    Scaffold(
-        topBar = {
-            ClearTuneTopAppBar(title = stringResource(R.string.offline_music), onBack = onBack)
-        },
-    ) { padding ->
-        if (offlineSongs.isEmpty()) {
-            ClearTuneEmptyState(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-                title = stringResource(R.string.offline_music),
-                description = stringResource(R.string.no_offline_music),
-                icon = Icons.Rounded.OfflineBolt,
-                action = stringResource(R.string.browse_library),
-                onAction = onBrowseLibrary,
-            )
-        } else {
-            LazyColumn(modifier = Modifier.padding(padding)) {
-                items(offlineSongs, key = Song::id) { song ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onPlay(offlineSongs, offlineSongs.indexOf(song)) }
-                            .padding(horizontal = 20.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        ClearTuneIconTile(Icons.Rounded.MusicNote)
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(horizontal = 14.dp),
-                        ) {
-                            Text(song.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
-                            Text(
-                                song.artistName,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Text(formatDurationLabel(song.durationSeconds), style = MaterialTheme.typography.bodySmall)
-                    }
-                    HorizontalDivider(modifier = Modifier.padding(start = 58.dp))
-                }
-            }
-        }
     }
 }
 
@@ -286,5 +209,3 @@ private fun formatBytes(bytes: Long): String = when {
     bytes >= 1_024 -> "%.1f KB".format(bytes / 1_024.0)
     else -> "$bytes B"
 }
-
-private fun formatDurationLabel(seconds: Long): String = "%d:%02d".format(seconds / 60, seconds % 60)

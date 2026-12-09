@@ -39,7 +39,13 @@ class SearchPlaylistSaveTest {
         assertTrue(message.startsWith("歌曲未加入歌单"))
     }
 
-    private fun check(id: String, ignore: Boolean = false, verify: (BatchPlaylistRepositoryTest.Fixture, String) -> Unit) {
+    @Test fun emptyPickerCreatesPlaylistWithOriginalSong() = check("search-song", create = true) { fixture, _ ->
+        val request = fixture.mutations.single()
+        assertEquals("夜间", request.getQueryParameter("name"))
+        assertEquals(listOf("search-song"), request.getQueryParameters("songId"))
+    }
+
+    private fun check(id: String, ignore: Boolean = false, create: Boolean = false, verify: (BatchPlaylistRepositoryTest.Fixture, String) -> Unit) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         BatchPlaylistRepositoryTest.Fixture().use { fixture ->
             runBlocking { fixture.seedPlaylist() }
@@ -53,7 +59,7 @@ class SearchPlaylistSaveTest {
                             state = SearchUiState(query = "眉间雪", results = SearchResults(emptyList(), emptyList(),
                                 listOf(Song(id, "眉间雪（纯歌版）", artistName = "晴愔")))),
                             recentSearches = emptyList(), genres = emptyList(),
-                            playlists = listOf(Playlist("p", "偶尔听听")), viewModel = model,
+                            playlists = if (create) emptyList() else listOf(Playlist("p", "偶尔听听")), viewModel = model,
                             onAlbum = {}, onArtist = {}, onPlaylist = {}, onPlay = { _, _ -> },
                             onPlayNext = {}, onDownload = {},
                         )
@@ -61,9 +67,23 @@ class SearchPlaylistSaveTest {
                 }
                 ui.onNodeWithContentDescription(context.getString(R.string.more_actions)).performClick()
                 ui.onNodeWithText(context.getString(R.string.add_to_playlist)).performClick()
-                ui.onNodeWithText("偶尔听听").performClick()
-                ui.waitUntil(10_000) { model.actionMessage.value != null }
-                verify(fixture, requireNotNull(model.actionMessage.value))
+                if (create) {
+                    ui.onNodeWithText(context.getString(R.string.batch_new_playlist)).performClick()
+                    ui.onNode(hasSetTextAction() and hasText(context.getString(R.string.batch_playlist_name)))
+                        .performClick().performTextInput("夜间")
+                    ui.onNodeWithText(context.getString(R.string.batch_create_and_add)).performScrollTo().assertIsDisplayed().performClick()
+                } else ui.onNodeWithText("偶尔听听").performClick()
+                ui.waitUntil(10_000) { model.actionMessage.value != null || model.playlistSongAddState.value.errorMessage != null }
+                val error = model.playlistSongAddState.value.errorMessage
+                if (error != null) { ui.onNodeWithText(error).assertIsDisplayed(); ui.onNodeWithText("偶尔听听").assertIsEnabled() }
+                verify(fixture, error ?: requireNotNull(model.actionMessage.value))
+                if (error != null) {
+                    fixture.ignoredIds = emptySet()
+                    ui.onNodeWithText("偶尔听听").performClick()
+                    ui.waitUntil(10_000) { model.actionMessage.value == "已添加到歌单" }
+                }
+                ui.waitUntil(5_000) { ui.onAllNodesWithText(context.getString(R.string.batch_new_playlist)).fetchSemanticsNodes().isEmpty() &&
+                    ui.onAllNodes(hasSetTextAction() and hasAnyAncestor(isDialog())).fetchSemanticsNodes().isEmpty() }
             } finally {
                 ui.runOnIdle { model.viewModelScope.cancel() }
             }

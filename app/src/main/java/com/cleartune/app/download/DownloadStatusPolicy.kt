@@ -16,7 +16,9 @@ internal fun downloadStatus(
         WorkInfo.State.FAILED -> DownloadStatus("FAILED", error ?: "后台下载任务失败，请点击继续重试")
         WorkInfo.State.CANCELLED -> DownloadStatus("PAUSED", "后台任务已取消，可点击继续下载")
         WorkInfo.State.SUCCEEDED -> DownloadStatus("FAILED", "下载任务已结束，但没有有效完成记录，请重试")
-        WorkInfo.State.RUNNING -> DownloadStatus("DOWNLOADING", row.failureReason.takeIf { row.state == "DOWNLOADING" })
+        // WorkManager can start a worker before it has a transfer slot.
+        // The worker records DOWNLOADING when it actually starts the transfer.
+        WorkInfo.State.RUNNING -> return null
         WorkInfo.State.BLOCKED -> DownloadStatus("QUEUED", "等待前置任务完成")
         WorkInfo.State.ENQUEUED -> DownloadStatus("QUEUED", when {
             !connected -> "等待网络连接"

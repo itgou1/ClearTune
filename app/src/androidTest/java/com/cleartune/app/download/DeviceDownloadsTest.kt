@@ -16,6 +16,38 @@ import org.junit.Test
 
 class DeviceDownloadsTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
+    @Test fun oldEmptyAndShortDownloadsBecomeRetryableAndTheirFilesArePreserved() = runBlocking<Unit> {
+        val account = accountStorageKey("https://legacy.example", UUID.randomUUID().toString())
+        val db = DatabaseFactory.create(context, account)
+        val store = DeviceDownloads(context)
+        val index = context.getSharedPreferences("device_downloads_v1", android.content.Context.MODE_PRIVATE)
+        val files = mutableListOf<File>()
+        try {
+            for (bytes in listOf(0, 192 * 1024)) {
+                val id = UUID.randomUUID().toString()
+                val file = File(context.cacheDir, "$id.wav").apply { writeBytes(ByteArray(bytes)) }
+                files += file
+                val song = Song("song-$bytes", "示例歌曲", suffix = "wav", sizeBytes = 3_000_000)
+                assertTrue(runCatching { store.publish(id, account, song, file) }.exceptionOrNull() is IllegalArgumentException)
+                val uri = Uri.fromFile(file).toString()
+                db.mediaDao().upsertSongs(listOf(song.toEntity()))
+                db.downloadDao().upsert(DownloadEntity(id, song.id, "COMPLETED", bytes.toLong(), bytes.toLong(), uri, null, 0))
+                val oldEntry = org.json.JSONObject().put("account", account).put("songId", song.id).put("title", song.title)
+                    .put("uri", uri).put("bytes", bytes).put("name", file.name)
+                assertTrue(index.edit().putString(id, oldEntry.toString()).commit())
+                assertNull(store.find(account, song.id, song.sizeBytes))
+                assertNull(store.find(account, song.id))
+                assertTrue(store.completedSongs().none { it.account == account })
+                assertEquals("FAILED", db.downloadDao().forRequest(id)?.state)
+                assertTrue(file.exists())
+            }
+        } finally {
+            files.forEach { index.edit().remove(it.nameWithoutExtension).commit(); it.delete() }
+            db.close()
+            context.deleteDatabase("cleartune_account_$account.db")
+        }
+    }
+
     @Test fun publicPublicationIsVerifiedIndexedAndIndependentOfLogin() = runBlocking<Unit> {
         val store = DeviceDownloads(context)
         val account = accountStorageKey("https://test.example", UUID.randomUUID().toString())
@@ -33,6 +65,17 @@ class DeviceDownloadsTest {
             }
             assertEquals(item.uri, store.publish(id, account, item.song, source).uri)
             assertArrayEquals(source.readBytes(), context.contentResolver.openInputStream(Uri.parse(item.uri))!!.use { it.readBytes() })
+            // Read a renamed and moved file through its stable MediaStore URI, then keep its last known folder.
+            val movedName = "$id-renamed.wav"
+            val movedFolder = "Music/Relocated/"
+            context.contentResolver.update(Uri.parse(item.uri), android.content.ContentValues().apply {
+                put(MediaStore.Audio.Media.RELATIVE_PATH, movedFolder)
+                put(MediaStore.Audio.Media.DISPLAY_NAME, movedName)
+            }, null, null)
+            val details = store.fileDetails(item)
+            assertEquals(movedName, details.name)
+            assertEquals(movedFolder, details.directory)
+            assertEquals(movedFolder, store.indexed(id)?.directory)
             store.remove(item, false)
             assertTrue(store.readable(item.uri))
             assertNull(store.find(account, "one"))
@@ -59,6 +102,11 @@ class DeviceDownloadsTest {
             val legacy = store.list().first { it.id == id && it.legacy }
             assertTrue(legacy.complete)
             assertFalse(store.list().first { it.uri == Uri.fromFile(partial).toString() }.complete)
+            val failedId = UUID.randomUUID().toString()
+            File(folder, "$failedId.revision").writeText("0")
+            db.downloadDao().upsert(DownloadEntity(failedId, "failed-song", "FAILED", 0, 4096,
+                null, "下载失败", System.currentTimeMillis()))
+            assertEquals(listOf(legacy), store.completedSongs().filter { it.account == account })
             // Simulate interruption after public index commit but before private cleanup.
             val published = store.publish(id, account, song, source)
             assertTrue(source.exists())

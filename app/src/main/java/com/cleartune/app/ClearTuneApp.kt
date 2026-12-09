@@ -81,7 +81,6 @@ import androidx.compose.material.icons.rounded.Insights
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material.icons.rounded.OfflinePin
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -132,7 +131,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -354,8 +352,9 @@ fun ClearTuneApp(
                 actionLabel = viewDownloadsLabel,
                 duration = SnackbarDuration.Short,
             )
-            if (result == SnackbarResult.ActionPerformed && currentRoute != "downloads") {
-                navController.navigate("downloads")
+            if (result == SnackbarResult.ActionPerformed) {
+                navController.navigate("downloads") { launchSingleTop = true }
+                navController.currentBackStackEntry?.savedStateHandle?.set("showDownloadTasks", true)
             }
         }
     }
@@ -457,6 +456,8 @@ fun ClearTuneApp(
             }
         },
     ) { padding ->
+        val menuDownloads = remember(downloads) { downloads.associate { it.songId to it.state } }
+        androidx.compose.runtime.CompositionLocalProvider(LocalSongDownloads provides menuDownloads) {
         NavHost(
             navController = navController,
             startDestination = "home",
@@ -592,6 +593,7 @@ fun ClearTuneApp(
             }
             committedBackComposable(navController, "my") {
                 val shareState by shareViewModel.state.collectAsStateWithLifecycle()
+                val summary = deviceDownloadSummary(downloads.count { it.state == DownloadState.COMPLETED })
                 LaunchedEffect(Unit) { shareViewModel.refresh() }
                 MainDestinationContent {
                     MyScreen(
@@ -599,7 +601,7 @@ fun ClearTuneApp(
                         playlists = libraryState.playlists,
                         viewModel = viewModel,
                         likedCount = libraryState.songs.count { it.starredAt != null },
-                        offlineCount = downloads.count { it.state == DownloadState.COMPLETED },
+                        offlineCount = summary?.songCount,
                         downloadCount = downloads.count { it.state != DownloadState.COMPLETED },
                         shareCount = shareState.shares.size,
                         isConnecting = libraryState.isRefreshing,
@@ -608,7 +610,6 @@ fun ClearTuneApp(
                         onListeningProfile = { navController.navigate("listening-profile") },
                         onPlaylist = { navController.navigate("playlist/${Uri.encode(it)}") },
                         onCreatePlaylist = viewModel::createPlaylist,
-                        onOffline = { navController.navigate("offline") },
                         onDownloads = { navController.navigate("downloads") },
                         onMyShares = { navController.navigate("my-shares") },
                         onSettings = { navController.navigate("settings") },
@@ -637,9 +638,6 @@ fun ClearTuneApp(
                     onBack = navController::popBackStack,
                     onPlay = playerViewModel::play,
                 )
-            }
-            committedBackComposable(navController, "offline") {
-                DeviceDownloadsScreen(onBack = { navController.popBackStack() })
             }
             committedBackComposable(
                 navController = navController,
@@ -719,6 +717,7 @@ fun ClearTuneApp(
                     viewModel = settingsViewModel,
                     onBack = navController::popBackStack,
                     onEqualizer = { navController.navigate("equalizer") },
+                    onDownloads = { navController.navigate("downloads") },
                     onLogout = onLogout,
                 )
             }
@@ -810,13 +809,17 @@ fun ClearTuneApp(
                     onBack = navController::popBackStack,
                 )
             }
-            committedBackComposable(navController, "downloads") {
+            committedBackComposable(navController, "downloads") { entry ->
+                val showTasks by entry.savedStateHandle.getStateFlow("showDownloadTasks", false).collectAsStateWithLifecycle()
                 DownloadsScreen(
+                    showTasks = showTasks,
+                    onSelectTasks = { entry.savedStateHandle["showDownloadTasks"] = it },
                     downloads = downloads,
                     songs = libraryState.songs,
-                    viewModel = downloadViewModel,
+                    onPause = downloadViewModel::pause,
+                    onRetry = downloadViewModel::retry,
+                    onDelete = downloadViewModel::delete,
                     onBack = navController::popBackStack,
-                    onPlay = playerViewModel::play,
                     onBrowseLibrary = {
                         navController.navigate("library") {
                             popUpTo(navController.graph.findStartDestination().id) { saveState = true }
@@ -836,6 +839,7 @@ fun ClearTuneApp(
                     onRefresh = { playerState.currentSong?.let(viewModel::refreshLyrics) },
                 )
             }
+        }
         }
     }
     ShareCreateSheet(shareViewModel, viewModel, onManage = { shareId ->
@@ -1144,7 +1148,7 @@ private fun MyScreen(
     playlists: List<Playlist>,
     viewModel: MusicViewModel,
     likedCount: Int,
-    offlineCount: Int,
+    offlineCount: Int?,
     downloadCount: Int,
     shareCount: Int,
     isConnecting: Boolean,
@@ -1153,7 +1157,6 @@ private fun MyScreen(
     onListeningProfile: () -> Unit,
     onPlaylist: (String) -> Unit,
     onCreatePlaylist: (String) -> Unit,
-    onOffline: () -> Unit,
     onDownloads: () -> Unit,
     onMyShares: () -> Unit,
     onSettings: () -> Unit,
@@ -1244,39 +1247,19 @@ private fun MyScreen(
                 )
             }
         }
-        item { MySectionTitle(stringResource(R.string.offline_and_downloads)) }
         item {
-            ElevatedCard(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp),
-            ) {
-                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    MyDownloadEntry(
-                        modifier = Modifier.weight(1f),
-                        icon = Icons.Rounded.OfflinePin,
-                        title = stringResource(R.string.offline_music),
-                        subtitle = stringResource(R.string.song_count, offlineCount),
-                        onClick = onOffline,
-                    )
-                    Box(
-                        modifier = Modifier
-                            .width(1.dp)
-                            .height(32.dp)
-                            .background(MaterialTheme.colorScheme.outlineVariant),
-                    )
-                    MyDownloadEntry(
-                        modifier = Modifier.weight(1f),
-                        icon = Icons.Rounded.Download,
-                        title = stringResource(R.string.downloads),
-                        subtitle = if (downloadCount == 0) {
-                            stringResource(R.string.my_no_download_tasks)
-                        } else {
-                            stringResource(R.string.download_task_count, downloadCount)
-                        },
-                        onClick = onDownloads,
-                    )
-                }
+            ElevatedCard(modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 16.dp)) {
+                val summary = listOfNotNull(
+                    offlineCount?.let { stringResource(R.string.my_downloaded_count, it) },
+                    if (downloadCount > 0) stringResource(R.string.download_task_count, downloadCount) else null,
+                ).joinToString(" · ")
+                MyDownloadEntry(
+                    modifier = Modifier.fillMaxWidth(),
+                    icon = Icons.Rounded.Download,
+                    title = stringResource(R.string.my_downloads),
+                    subtitle = summary,
+                    onClick = onDownloads,
+                )
             }
         }
         item {
@@ -1515,6 +1498,7 @@ private fun MyDownloadEntry(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        Icon(Icons.Rounded.ChevronRight, contentDescription = null)
     }
 }
 
@@ -1764,9 +1748,7 @@ internal fun SearchScreen(
                                     onDownload = { onDownload(song) },
                                     onToggleLike = { viewModel.toggleSongFavorite(song) },
                                     onShare = { onShare(song) },
-                                    onAddToPlaylist = { playlistId ->
-                                        viewModel.addPlaylistSong(playlistId, song.id)
-                                    },
+
                                 )
                             },
                         )
@@ -1974,6 +1956,7 @@ internal fun LibraryScreen(
             }
         }
         val contentState = when {
+            selectedTab == 4 && viewModel.usesLocalFolders -> selectedTab
             (state.isInitializing || state.isRefreshing) &&
                 state.albums.isEmpty() && state.artists.isEmpty() && state.songs.isEmpty() -> -2
             state.albums.isEmpty() && state.artists.isEmpty() && state.songs.isEmpty() -> -1
@@ -2139,9 +2122,7 @@ internal fun LibraryScreen(
                                         song = song,
                                         playlists = state.playlists,
                                         viewModel = viewModel,
-                                        onAddToPlaylist = { playlistId ->
-                                            viewModel.addPlaylistSong(playlistId, song.id)
-                                        },
+
                                         onToggleLike = { viewModel.toggleSongFavorite(song) },
                                         onPlayNext = { onPlayNext(song) },
                                         onDownload = { onDownload(song) },
@@ -2333,7 +2314,18 @@ internal fun LibraryScreen(
                         HorizontalDivider()
                     }
                 }
-                4 -> FolderBrowser(state = folderState, viewModel = viewModel, onPlay = onPlay)
+                4 -> if (viewModel.usesLocalFolders) {
+                    val page by viewModel.localFolderPage.collectAsStateWithLifecycle()
+                    LocalFolderBrowser(page, folderState.loading, folderState.errorMessage, viewModel::navigateFolder,
+                        onRefresh, onPlay) { song, play ->
+                        MusicSongRow(song = song, viewModel = viewModel, onClick = play) {
+                            SongActionsMenu(song, state.playlists, viewModel,
+                                onToggleLike = { viewModel.toggleSongFavorite(song) },
+                                onPlayNext = { onPlayNext(song) }, onDownload = { onDownload(song) },
+                                onShare = { onShare(song) })
+                        }
+                    }
+                } else FolderBrowser(state = folderState, viewModel = viewModel, onPlay = onPlay)
                 else -> Unit
             }
         }
@@ -2434,11 +2426,10 @@ private fun GenreSongsScreen(
                         showTrackNumber = false,
                         trailingContent = {
                             AddToPlaylistAction(
+                                song = song,
                                 playlists = playlists,
                                 viewModel = viewModel,
-                                onAddToPlaylist = { playlistId ->
-                                    viewModel.addPlaylistSong(playlistId, song.id)
-                                },
+
                             )
                         },
                     )
@@ -2659,7 +2650,7 @@ private fun FolderBrowser(
         items(folders, key = { "folder-${it.id}" }) { folder ->
             ListItem(
                 headlineContent = { Text(folder.name) },
-                leadingContent = { Icon(Icons.Rounded.Folder, contentDescription = null) },
+                leadingContent = { StackedFolderIcon() },
                 trailingContent = { Icon(Icons.Rounded.ChevronRight, contentDescription = null) },
                 modifier = Modifier.clickable { viewModel.openFolder(folder) },
             )
@@ -2746,9 +2737,7 @@ internal fun AlbumDetailScreen(
                             onPlayNext = { onPlayNext(song) },
                             onDownload = { onDownload(listOf(song)) },
                             onShare = { onShare(song.shareTarget()) },
-                            onAddToPlaylist = { playlistId ->
-                                viewModel.addPlaylistSong(playlistId, song.id)
-                            },
+
                         )
                     },
                 )
@@ -2820,9 +2809,7 @@ internal fun ArtistDetailScreen(
                                 onPlayNext = { onPlayNext(song) },
                                 onDownload = { onDownload(listOf(song)) },
                                 onShare = { onShare(song) },
-                                onAddToPlaylist = { playlistId ->
-                                    viewModel.addPlaylistSong(playlistId, song.id)
-                                },
+
                             )
                         },
                     )
@@ -2982,7 +2969,7 @@ internal fun PlaylistDetailScreen(
                             playlists = playlists,
                             viewModel = viewModel,
                             onToggleLike = { viewModel.toggleSongFavorite(song) },
-                            onAddToPlaylist = { playlistId -> viewModel.addPlaylistSong(playlistId, song.id) },
+
                             showAddToPlaylist = false,
                             onPlayNext = { onPlayNext(song) },
                             onDownload = { onDownload(listOf(song)) },
@@ -4197,7 +4184,6 @@ internal fun SongActionsMenu(
     song: Song,
     playlists: List<Playlist>,
     viewModel: MusicViewModel,
-    onAddToPlaylist: (String) -> Unit,
     onToggleLike: () -> Unit,
     onPlayNext: () -> Unit,
     onDownload: () -> Unit,
@@ -4205,8 +4191,9 @@ internal fun SongActionsMenu(
     showAddToPlaylist: Boolean = true,
 ) {
     val musicTagActions = com.cleartune.app.metadata.LocalMusicTagActions.current
+    val downloadState = LocalSongDownloads.current[song.id]
     var expanded by remember { mutableStateOf(false) }
-    var showPlaylistPicker by remember { mutableStateOf(false) }
+    var playlistTarget by remember { mutableStateOf<Song?>(null) }
     var showDetails by remember { mutableStateOf(false) }
     val isLiked = song.starredAt != null
 
@@ -4218,12 +4205,21 @@ internal fun SongActionsMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
         ) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.play_next)) },
+                leadingIcon = { Icon(Icons.Rounded.SkipNext, contentDescription = null) },
+                onClick = {
+                    expanded = false
+                    onPlayNext()
+                },
+            )
             if (showAddToPlaylist) DropdownMenuItem(
                 text = { Text(stringResource(R.string.add_to_playlist)) },
                 leadingIcon = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null) },
                 onClick = {
                     expanded = false
-                    showPlaylistPicker = true
+                    viewModel.resetPlaylistSongAddState()
+                    playlistTarget = song
                 },
             )
             DropdownMenuItem(
@@ -4240,15 +4236,8 @@ internal fun SongActionsMenu(
                 },
             )
             DropdownMenuItem(
-                text = { Text(stringResource(R.string.play_next)) },
-                leadingIcon = { Icon(Icons.Rounded.SkipNext, contentDescription = null) },
-                onClick = {
-                    expanded = false
-                    onPlayNext()
-                },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.download_action)) },
+                text = { Text(stringResource(downloadState.menuLabel)) },
+                enabled = downloadState.canRequest,
                 leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
                 onClick = {
                     expanded = false
@@ -4261,7 +4250,7 @@ internal fun SongActionsMenu(
                 onClick = { expanded = false; onShare() },
             )
             DropdownMenuItem(
-                text = { Text("音乐标签") },
+                text = { Text(stringResource(R.string.edit_music_tags)) },
                 leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Label, contentDescription = null) },
                 onClick = { expanded = false; musicTagActions.open(song) },
             )
@@ -4276,17 +4265,7 @@ internal fun SongActionsMenu(
         }
     }
 
-    if (showPlaylistPicker) {
-        PlaylistPickerDialog(
-            playlists = playlists,
-            viewModel = viewModel,
-            onSelect = { playlistId ->
-                onAddToPlaylist(playlistId)
-                showPlaylistPicker = false
-            },
-            onDismiss = { showPlaylistPicker = false },
-        )
-    }
+    playlistTarget?.let { target -> SingleSongPlaylistSheet(target, playlists, viewModel) { playlistTarget = null } }
 
     if (showDetails) {
         SongDetailsDialog(song = song, onDismiss = { showDetails = false }) { modifier ->
@@ -4299,82 +4278,12 @@ internal fun SongActionsMenu(
 }
 
 @Composable
-private fun AddToPlaylistAction(
-    playlists: List<Playlist>,
-    viewModel: MusicViewModel,
-    onAddToPlaylist: (String) -> Unit,
-) {
-    var showPlaylistPicker by remember { mutableStateOf(false) }
-    IconButton(onClick = { showPlaylistPicker = true }) {
-        Icon(
-            Icons.AutoMirrored.Rounded.PlaylistAdd,
-            contentDescription = stringResource(R.string.add_to_playlist),
-        )
+private fun AddToPlaylistAction(song: Song, playlists: List<Playlist>, viewModel: MusicViewModel) {
+    var target by remember { mutableStateOf<Song?>(null) }
+    IconButton(onClick = { viewModel.resetPlaylistSongAddState(); target = song }) {
+        Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = stringResource(R.string.add_to_playlist))
     }
-    if (showPlaylistPicker) {
-        PlaylistPickerDialog(
-            playlists = playlists,
-            viewModel = viewModel,
-            onSelect = { playlistId ->
-                onAddToPlaylist(playlistId)
-                showPlaylistPicker = false
-            },
-            onDismiss = { showPlaylistPicker = false },
-        )
-    }
-}
-
-@Composable
-private fun PlaylistPickerDialog(
-    playlists: List<Playlist>,
-    viewModel: MusicViewModel,
-    onSelect: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    LaunchedEffect(Unit) { viewModel.refreshPlaylists() }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.add_to_playlist)) },
-        text = {
-            if (playlists.isEmpty()) {
-                Text(stringResource(R.string.empty_playlists))
-            } else {
-                LazyColumn(Modifier.heightIn(max = 420.dp)) {
-                    items(playlists, key = Playlist::id) { playlist ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onSelect(playlist.id) }
-                                .padding(vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            PlaylistCover(
-                                id = playlist.coverArtId,
-                                description = playlist.name,
-                                viewModel = viewModel,
-                                modifier = Modifier.size(40.dp),
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column {
-                                Text(playlist.name, fontWeight = FontWeight.Medium)
-                                Text(
-                                    stringResource(R.string.song_count, playlist.songCount),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.cancel))
-            }
-        },
-    )
+    target?.let { SingleSongPlaylistSheet(it, playlists, viewModel) { target = null } }
 }
 
 @Composable
@@ -4545,7 +4454,7 @@ internal fun Song.displayCoverArtId(): String? {
 }
 
 @Composable
-private fun LoadingBlock(text: String? = null) {
+internal fun LoadingBlock(text: String? = null) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -4559,7 +4468,7 @@ private fun LoadingBlock(text: String? = null) {
 }
 
 @Composable
-private fun EmptyBlock(
+internal fun EmptyBlock(
     text: String,
     action: String? = null,
     onAction: (() -> Unit)? = null,

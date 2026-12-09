@@ -90,12 +90,13 @@ class PlaybackRepository @Inject constructor(
         val streams = mutableMapOf<String, String>()
         var usesStreaming = false
         val device = com.cleartune.app.download.DeviceDownloads(context)
-        val publicFiles = device.playbackFiles(session.accountKey, songs.map { it.id }.toSet())
+        val publicFiles = device.playbackFiles(session.accountKey, songs.associate { it.id to it.sizeBytes })
         songs.forEach { song ->
             val download = database.downloadDao().forSong(song.id)
             val publicFile = publicFiles[song.id]?.takeIf { it.uri !in rejectedLocalUris }
             val localUri = publicFile?.uri ?: download?.localUri?.takeIf {
-                it.startsWith("file:") && it !in rejectedLocalUris && download.state == com.cleartune.core.model.DownloadState.COMPLETED.name && device.readable(it, download.totalBytes)
+                it !in rejectedLocalUris && download.state == com.cleartune.core.model.DownloadState.COMPLETED.name &&
+                    device.readableLegacy(it, song.sizeBytes, download.totalBytes)
             }
             if (localUri != null) {
                 streams[song.id] = localUri

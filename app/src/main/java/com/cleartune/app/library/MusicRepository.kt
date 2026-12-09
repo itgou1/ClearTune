@@ -3,6 +3,8 @@ package com.cleartune.app.library
 import androidx.room.withTransaction
 import android.os.SystemClock
 import com.cleartune.app.auth.AccountSession
+import com.cleartune.core.database.FolderLibraryEntity
+import com.cleartune.core.database.FolderPathEntity
 import com.cleartune.core.database.PlaylistSongEntity
 import com.cleartune.core.database.PendingMutationEntity
 import com.cleartune.core.database.toCacheWrite
@@ -17,6 +19,7 @@ import com.cleartune.core.model.Lyrics
 import com.cleartune.core.model.MusicDirectory
 import com.cleartune.core.model.MusicFolder
 import com.cleartune.core.network.LibraryRemoteDataSource
+import com.cleartune.core.network.NavidromeFileClient
 import com.cleartune.core.network.FavoriteTargetType
 import com.cleartune.core.network.OpenSubsonicApiFactory
 import com.cleartune.core.network.RemoteResult
@@ -52,6 +55,35 @@ class MusicRepository @Inject constructor(
     private val database = session.database
     private val mediaDao = database.mediaDao()
     private val lyricsDao = database.lyricsDao()
+    private val folderDao = database.folderIndexDao()
+    val usesLocalFolders = session.profile.serverType.equals("navidrome", ignoreCase = true)
+    internal val indexedLibraries = folderDao.observe()
+    private val folderRefreshMutex = Mutex()
+
+    suspend fun updateFolderIndex(force: Boolean): String? = folderRefreshMutex.withLock {
+        try {
+            if (!force && folderDao.hasSnapshot()) return@withLock null
+            val roots = when (val result = musicFolders()) {
+                is RemoteResult.Success -> result.value
+                is RemoteResult.Failure -> return@withLock result.error.userMessage
+            }
+            val credentials = session.credentials() ?: return@withLock "账号已切换"
+            val paths = if (roots.isEmpty()) emptyList() else
+                NavidromeFileClient(credentials).libraryPaths(roots.map { it.id }.toSet())
+            if (!session.active) return@withLock "账号已切换"
+            folderDao.replace(
+                roots.map { FolderLibraryEntity(it.id, it.name) },
+                paths.map { FolderPathEntity(it.songId, it.libraryId, it.path) },
+            )
+            null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: java.io.IOException) {
+            "无法连接 Navidrome，请检查网络后重试"
+        } catch (_: Exception) {
+            "未能更新真实目录，请检查 Navidrome 接口和账号权限后重试"
+        }
+    }
     val artworkAccountKey: String get() = session.accountKey
     private val remoteSearchCache = ConcurrentHashMap<RemoteSearchCacheKey, CachedRemoteSearch>()
     private val playlistRefreshMutex = Mutex()

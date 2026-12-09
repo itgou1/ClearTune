@@ -90,7 +90,7 @@ internal fun FavoriteSongsScreen(
                 actions = {
                     SongActionsMenu(song = song, playlists = playlists, viewModel = viewModel,
                         onToggleLike = { viewModel.setSongFavorite(song, false) },
-                        onAddToPlaylist = { viewModel.addPlaylistSong(it, song.id) },
+
                         onPlayNext = { onPlayNext(song) }, onDownload = { onDownload(listOf(song)) },
                         onShare = { onShare(song.shareTarget()) })
                 })

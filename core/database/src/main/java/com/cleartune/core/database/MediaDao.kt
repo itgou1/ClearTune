@@ -394,8 +394,20 @@ interface DownloadDao {
     @Query("SELECT * FROM downloads WHERE requestId = :requestId LIMIT 1")
     suspend fun forRequest(requestId: String): DownloadEntity?
 
+    @Query("""UPDATE downloads SET state = 'FAILED', failureReason = '下载文件大小与原曲不符，请重新下载'
+        WHERE requestId = :requestId AND localUri = :uri AND state = 'COMPLETED'""")
+    suspend fun markIncomplete(requestId: String, uri: String)
+
     @Query("SELECT * FROM downloads")
     suspend fun all(): List<DownloadEntity>
+
+    @Query("""UPDATE downloads SET requestId = :newId, state = 'QUEUED', bytesDownloaded = :bytes,
+        totalBytes = :total, localUri = NULL, failureReason = NULL, updatedAt = :now
+        WHERE requestId = :previous AND state NOT IN ('QUEUED', 'DOWNLOADING')""")
+    suspend fun requeue(previous: String, newId: String, bytes: Long, total: Long?, now: Long): Int
+
+    @Query("UPDATE downloads SET bytesDownloaded = :bytes WHERE requestId = :id AND state = 'PAUSED'")
+    suspend fun setPausedBytes(id: String, bytes: Long)
 
     // Workers may update their own live request, never recreate a deleted/replaced task.
     @Query("""UPDATE downloads SET state = :state, bytesDownloaded = :bytes,
@@ -412,7 +424,8 @@ interface DownloadDao {
     @Query("UPDATE downloads SET state = 'PAUSED', failureReason = '已退出账号，重新登录后可继续下载' WHERE state IN ('QUEUED', 'DOWNLOADING')")
     suspend fun pauseActiveDownloads()
 
-    @Query("SELECT * FROM downloads ORDER BY updatedAt DESC")
+    // Progress updates keep the same rowid. A new request joins the end of the queue.
+    @Query("SELECT * FROM downloads ORDER BY rowid ASC")
     fun observeAll(): Flow<List<DownloadEntity>>
 
     @Query("SELECT * FROM downloads WHERE songId = :songId LIMIT 1")
@@ -423,6 +436,9 @@ interface DownloadDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(item: DownloadEntity)
+
+    @Query("DELETE FROM downloads WHERE requestId = :requestId AND localUri = :uri")
+    suspend fun deletePublished(requestId: String, uri: String)
 
     @Query("DELETE FROM downloads WHERE requestId = :requestId")
     suspend fun delete(requestId: String)

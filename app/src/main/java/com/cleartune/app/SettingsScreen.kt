@@ -79,10 +79,11 @@ internal fun FullSettingsScreen(
     viewModel: SettingsViewModel,
     onBack: () -> Unit,
     onEqualizer: () -> Unit,
+    onDownloads: () -> Unit,
     onLogout: () -> Unit,
 ) {
     var cachePage by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
-    if (cachePage) { CacheManagementScreen { cachePage = false }; return }
+    if (cachePage) { CacheManagementScreen(onDownloads = onDownloads, onBack = { cachePage = false }); return }
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val musicTagActions = com.cleartune.app.metadata.LocalMusicTagActions.current
     val update by viewModel.updateState.collectAsStateWithLifecycle()

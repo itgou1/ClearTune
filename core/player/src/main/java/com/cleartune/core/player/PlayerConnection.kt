@@ -134,9 +134,12 @@ class PlayerConnection(context: Context) {
             return
         }
         sourceUris = streamUrls.toMap()
-        songMap = songs.associateBy(Song::id)
-        val replayGainQueue = ReplayGainMetadata.queueValues(songs)
-        val items = songs.mapNotNull { song ->
+        // Playlists may contain repeated IDs. Only the playback queue is unique.
+        val selectedId = songs[startIndex.coerceIn(songs.indices)].id
+        val queue = songs.distinctBy(Song::id)
+        songMap = queue.associateBy(Song::id)
+        val replayGainQueue = ReplayGainMetadata.queueValues(queue)
+        val items = queue.mapNotNull { song ->
             val stream = streamUrls[song.id] ?: return@mapNotNull null
             MediaItem.Builder()
                 .setMediaId(song.id)
@@ -169,7 +172,8 @@ class PlayerConnection(context: Context) {
                 pause()
                 stop()
             }
-            setMediaItems(items, startIndex.coerceIn(items.indices), positionMs.coerceAtLeast(0))
+            val selectedIndex = items.indexOfFirst { it.mediaId == selectedId }
+            setMediaItems(items, selectedIndex.coerceAtLeast(0), if (selectedIndex >= 0) positionMs.coerceAtLeast(0) else 0)
             applyMode(this, mode)
             if (playWhenReady) {
                 prepare()

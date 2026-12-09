@@ -3,9 +3,6 @@ package com.cleartune.app
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.MoreVert
@@ -17,6 +14,7 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -35,6 +33,31 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 
+internal data class DeviceDownloadSummary(val songCount: Int, val bytes: Long)
+
+private fun List<DeviceDownload>.summary() =
+    DeviceDownloadSummary(size, sumOf { if (it.available) it.bytes else 0L })
+
+@Composable
+internal fun deviceDownloadSummary(completedTaskCount: Int = 0): DeviceDownloadSummary? {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val summary by produceState<DeviceDownloadSummary?>(null, context, lifecycle, completedTaskCount) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val files = try {
+                DeviceDownloads(context).completedSongs()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                value = null
+                return@repeatOnLifecycle
+            }
+            value = files.summary()
+        }
+    }
+    return summary
+}
+
 @Composable
 internal fun DeviceDownloadRow(
     item: DeviceDownload, busy: Boolean, playing: Boolean,
@@ -42,7 +65,9 @@ internal fun DeviceDownloadRow(
     onExport: () -> Unit, onLocate: () -> Unit, onDetails: () -> Unit, onDelete: () -> Unit,
 ) {
     var menu by remember(item.uri) { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().then(
+        if (item.complete && item.available) Modifier.clickable(enabled = !busy, onClick = onPlay) else Modifier
+    ).padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
             Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
                 Icon(Icons.Rounded.MusicNote, null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
@@ -97,7 +122,11 @@ internal fun DeviceDownloadRow(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun DeviceDownloadsScreen(onBack: () -> Unit) {
+internal fun DeviceDownloadsScreen(
+    title: Int = R.string.device_downloads,
+    tabs: @Composable (enabled: Boolean) -> Unit = {},
+    onBack: () -> Unit,
+) {
     val context = LocalContext.current
     val resources = androidx.compose.ui.platform.LocalResources.current
     val store = remember { DeviceDownloads(context) }
@@ -117,12 +146,12 @@ internal fun DeviceDownloadsScreen(onBack: () -> Unit) {
     BackHandler(enabled = busy) {}
     fun action(block: suspend () -> Unit) {
         if (busy) return
-        scope.launch { busy = true; try { block(); items = store.list() }
+        scope.launch { busy = true; try { block(); items = store.completedSongs() }
             catch (error: Exception) { message = error.message } finally { busy = false } }
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(lifecycle) { lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-        while (true) { if (!busy) runCatching { items = store.list() }.onFailure { message = it.message }; delay(5000) }
+        while (true) { if (!busy) runCatching { items = store.completedSongs() }.onFailure { message = it.message }; delay(5000) }
     } }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         message = resources.getString(if (it) R.string.device_permission_granted else R.string.device_permission_denied)
@@ -135,6 +164,10 @@ internal fun DeviceDownloadsScreen(onBack: () -> Unit) {
         }
         relocating = null
     }
+    fun locateDownload(item: DeviceDownload) {
+        relocating = item
+        locate.launch(arrayOf("audio/*"))
+    }
     fun external(item: DeviceDownload, share: Boolean) {
         runCatching {
             val original = Uri.parse(item.uri)
@@ -146,13 +179,19 @@ internal fun DeviceDownloadsScreen(onBack: () -> Unit) {
         }.onFailure { message = it.message }
     }
     val legacy = items.filter { it.legacy }
+    val summary = remember(items) { items.summary() }
     Scaffold(
-        topBar = { ClearTuneTopAppBar(stringResource(R.string.device_downloads), onBack = { if (!busy) onBack() }) },
+        topBar = {
+            Column {
+                ClearTuneTopAppBar(stringResource(title), onBack = { if (!busy) onBack() })
+                tabs(!busy)
+            }
+        },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(16.dp)) {
             item {
-                Text(stringResource(R.string.device_download_summary, items.size, storageBytes(items.sumOf { it.bytes })),
+                Text(stringResource(R.string.downloaded_songs_summary, summary.songCount, storageBytes(summary.bytes)),
                     modifier = Modifier.padding(bottom = 16.dp), style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (android.os.Build.VERSION.SDK_INT <= 28 &&
@@ -172,7 +211,7 @@ internal fun DeviceDownloadsScreen(onBack: () -> Unit) {
                         }
                     }
                 }
-                if (items.isEmpty() && !busy) Text(stringResource(R.string.no_downloads), modifier = Modifier.padding(vertical = 32.dp))
+                if (items.isEmpty() && !busy) Text(stringResource(R.string.no_offline_music), modifier = Modifier.padding(vertical = 32.dp))
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             }
             items(items, key = { "${it.account}:${it.id}:${it.legacy}:${it.uri}" }) { item ->
@@ -187,8 +226,8 @@ internal fun DeviceDownloadsScreen(onBack: () -> Unit) {
                     },
                     onShare = { external(item, true) }, onOpen = { external(item, false) },
                     onExport = { action { store.migrate(item) } },
-                    onLocate = { relocating = item; locate.launch(arrayOf("audio/*")) },
-                    onDetails = { details = item }, onDelete = { pending = item })
+                    onLocate = { locateDownload(item) },
+                    onDetails = { action { details = store.fileDetails(item) } }, onDelete = { pending = item })
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
             }
         }
@@ -206,20 +245,12 @@ internal fun DeviceDownloadsScreen(onBack: () -> Unit) {
             }
         }) { Text(stringResource(R.string.device_migrate_all, legacy.count { it.complete && it.available })) } },
         dismissButton = { TextButton(onClick = { showLegacy = false }) { Text(stringResource(R.string.cancel_action)) } })
-    details?.let { item -> AlertDialog(onDismissRequest = { details = null },
-        title = { Text(stringResource(R.string.device_file_info)) },
-        text = { SelectionContainer {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(item.name)
-                Text(storageBytes(item.bytes))
-                Text(item.uri)
-                if (item.legacy) Text(stringResource(R.string.device_legacy_account, item.account.take(8)))
-                if (!item.complete) Text(stringResource(R.string.device_partial))
-                if (!item.available) Text(stringResource(R.string.device_unavailable))
-                if (item.needsUpdate) Text(stringResource(R.string.device_needs_update))
-            }
-        } },
-        confirmButton = { TextButton(onClick = { details = null }) { Text(stringResource(R.string.device_close)) } }) }
+    details?.let { item ->
+        DownloadFileInfoDialog(item, onDismiss = { details = null }, onLocate = {
+            details = null
+            locateDownload(item)
+        })
+    }
     pending?.let { item -> AlertDialog(onDismissRequest = { pending = null },
         title = { Text(stringResource(R.string.device_delete_title)) }, text = { Text(stringResource(R.string.device_delete_message)) },
         confirmButton = { TextButton(onClick = { pending = null; action { store.remove(item, true) } }) { Text(stringResource(R.string.device_delete_file)) } },

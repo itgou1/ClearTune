@@ -1,6 +1,7 @@
 package com.cleartune.app
 
 import android.view.View
+import androidx.compose.ui.graphics.asAndroidBitmap
 import android.view.ViewGroup
 import androidx.compose.runtime.*
 import androidx.compose.foundation.layout.Column
@@ -14,6 +15,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cleartune.app.download.DeviceDownload
 import com.cleartune.app.library.LyricsUiState
 import com.cleartune.core.designsystem.ClearTuneTheme
+import com.cleartune.core.model.DownloadItem
+import com.cleartune.core.model.DownloadState
 import com.cleartune.core.model.Song
 import com.cleartune.core.player.PlaybackStatus
 import com.cleartune.core.player.PlayerUiState
@@ -64,6 +67,82 @@ class RecentUiChangesTest {
 
     private fun hasScreenOn(view: View): Boolean = view.keepScreenOn ||
         (view is ViewGroup && (0 until view.childCount).any { hasScreenOn(view.getChildAt(it)) })
+
+    @Test fun downloadTabsSeparateFilesFromUnfinishedTasks() {
+        val task = DownloadItem("request", song.id, DownloadState.DOWNLOADING)
+        var downloads by mutableStateOf(listOf(task))
+        var showTasks by mutableStateOf(false)
+        ui.setContent {
+            ClearTuneTheme {
+                DownloadsScreen(downloads, listOf(song), showTasks, { showTasks = it },
+                    onPause = {}, onRetry = { _, _ -> }, onDelete = {}, onBack = {}, onBrowseLibrary = {})
+            }
+        }
+        ui.onNodeWithText("已下载").assertIsSelected()
+        ui.onNodeWithText("下载任务").performClick().assertIsSelected()
+        ui.onNodeWithText("最多同时下载 3 首").assertIsDisplayed()
+        ui.onNodeWithText(song.title).assertIsDisplayed()
+        ui.onNodeWithText("取消任务").performClick()
+        ui.onNode(isDialog()).assertExists()
+        ui.runOnIdle { downloads = listOf(task.copy(state = DownloadState.COMPLETED)) }
+        ui.onNode(isDialog()).assertDoesNotExist()
+        ui.onNodeWithText(song.title).assertDoesNotExist()
+        ui.onNodeWithText("暂无任务").assertIsDisplayed()
+        ui.onNodeWithText("已下载").performClick().assertIsSelected()
+    }
+
+    @Test fun failedDownloadCanRetryOrRemoveFromItsTask() {
+        val task = DownloadItem("request", song.id, DownloadState.FAILED, bytesDownloaded = 192L * 1024)
+        var retried: DownloadItem? = null
+        var removed: DownloadItem? = null
+        ui.setContent {
+            ClearTuneTheme {
+                DownloadsScreen(listOf(task), listOf(song), true, {}, {}, { item, _ -> retried = item },
+                    { removed = it }, {}, {})
+            }
+        }
+        ui.onNodeWithText("重试").performClick()
+        ui.runOnIdle { assertEquals(task, retried) }
+        ui.onNodeWithText("移除任务").performClick()
+        ui.onNodeWithText("此任务已下载的部分也会一并删除。").assertIsDisplayed()
+        ui.onNodeWithText("取消").performClick()
+        ui.runOnIdle { assertNull(removed) }
+        ui.onNodeWithText("移除任务").performClick()
+        ui.onNode(hasText("移除任务") and hasAnyAncestor(isDialog())).performClick()
+        ui.runOnIdle { assertEquals(task, removed) }
+    }
+
+    @Test fun fileInfoShowsReadableLocationAndKeepsTechnicalDetailsCollapsed() {
+        val item = DeviceDownload("id", "account", Song("song", "远山回声", artistName = "林间来信"),
+            "content://media/external/audio/media/27", 4_404_019, "林间来信 - 远山回声.wav", directory = "Music/ClearTune/")
+        var available by mutableStateOf(true)
+        var relocations = 0
+        ui.setContent { ClearTuneTheme {
+            DownloadFileInfoDialog(item.copy(available = available), {}, { relocations++ })
+        } }
+        ui.onNodeWithText("林间来信 · WAV · 4.2 MB").assertIsDisplayed()
+        ui.onNodeWithText("音乐 / ClearTune").assertIsDisplayed()
+        ui.onNodeWithText(item.uri).assertDoesNotExist()
+        ui.onNodeWithText("重新定位").assertDoesNotExist()
+        fun capture(name: String) {
+            val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+            val image = ui.onNode(isDialog()).captureToImage().asAndroidBitmap()
+            java.io.File(context.cacheDir, name).outputStream().use {
+                image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+            }
+        }
+        capture("file-info-available.png")
+        ui.onNodeWithText("技术信息").performClick()
+        ui.onNodeWithText(item.uri).performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("复制 URI").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("技术信息").performScrollTo().performClick()
+        ui.runOnIdle { available = false }
+        ui.onNodeWithText("上次保存位置").assertIsDisplayed()
+        ui.onNodeWithText("无法访问此文件").assertIsDisplayed()
+        capture("file-info-unavailable.png")
+        ui.onNodeWithText("重新定位").performClick()
+        ui.runOnIdle { assertEquals(1, relocations) }
+    }
 
     @Test fun downloadsKeepSecondaryActionsInMenuAndShowUpdateOnlyOnce() {
         var plays = 0

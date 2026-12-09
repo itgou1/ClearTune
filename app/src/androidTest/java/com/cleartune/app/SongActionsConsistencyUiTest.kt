@@ -159,10 +159,10 @@ class SongActionsConsistencyUiTest {
         fun menuItem(label: String) = ui.onNode(hasText(label) and hasAnyAncestor(isPopup()))
         openMenu()
         if (screen == "playlist") menuItem(context.getString(R.string.add_to_playlist)).assertDoesNotExist()
-        val labels = (if (screen == "playlist") emptyList() else listOf(context.getString(R.string.add_to_playlist))) + listOf(
+        val labels = listOf(context.getString(R.string.play_next)) + (if (screen == "playlist") emptyList() else listOf(context.getString(R.string.add_to_playlist))) + listOf(
             context.getString(R.string.unlike_song),
-            context.getString(R.string.play_next), context.getString(R.string.download_action),
-            "分享歌曲", "音乐标签", context.getString(R.string.song_details),
+            context.getString(R.string.menu_download_song),
+            "分享歌曲", "编辑音乐标签", context.getString(R.string.song_details),
         )
         val tops = labels.map { label ->
             menuItem(label).assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top
@@ -170,11 +170,11 @@ class SongActionsConsistencyUiTest {
         assertTrue("Menu order on $screen", tops.zipWithNext().all { (a, b) -> a < b })
         menuItem(context.getString(R.string.play_next)).performClick()
         openMenu()
-        menuItem(context.getString(R.string.download_action)).performClick()
+        menuItem(context.getString(R.string.menu_download_song)).performClick()
         openMenu()
         menuItem("分享歌曲").performClick()
         openMenu()
-        menuItem("音乐标签").performClick()
+        menuItem("编辑音乐标签").performClick()
         openMenu()
         menuItem(context.getString(R.string.song_details)).performClick()
         ui.onNode(hasText("Beta fixture") and hasAnyAncestor(isDialog())).assertIsDisplayed()
@@ -196,11 +196,9 @@ class SongActionsConsistencyUiTest {
 
     @Test fun likeStateAndPlaylistSelectionWorkThroughSharedMenu() = withModel { model ->
         var song by mutableStateOf(songs.first())
-        var target: String? = null
         ui.setContent {
             ClearTuneTheme { Column {
                 SongActionsMenu(song, listOf(Playlist("target", "Target playlist", 1)), model,
-                    onAddToPlaylist = { target = it },
                     onToggleLike = { song = song.copy(starredAt = if (song.starredAt == null) 1L else null) },
                     onPlayNext = {}, onDownload = {}, onShare = {})
             } }
@@ -213,9 +211,8 @@ class SongActionsConsistencyUiTest {
         ui.runOnIdle { assertNull(song.starredAt) }
         openMenu()
         ui.onNodeWithText(context.getString(R.string.add_to_playlist)).performClick()
-        ui.onNodeWithText("Target playlist").performClick()
-        ui.runOnIdle { assertEquals("target", target) }
-        ui.onNodeWithText("Target playlist").assertDoesNotExist()
+        ui.onNodeWithText("Target playlist").assertIsDisplayed()
+        ui.onNodeWithText(context.getString(R.string.batch_new_playlist)).assertIsDisplayed()
     }
 
     @Test fun playlistLongPressRemovesOnlySelectedOccurrenceOfDuplicateSong() = withModel { model ->
