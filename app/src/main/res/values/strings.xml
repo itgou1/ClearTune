@@ -182,6 +182,8 @@
     <string name="unknown_artist">未知艺术家</string>
     <string name="no_favorite_songs">还没有喜欢的音乐</string>
     <string name="my_downloads">我的下载</string>
+    <string name="my_shares">我的分享</string>
+    <string name="my_share_link_count">%1$d 条分享链接</string>
     <string name="downloaded_songs">已下载歌曲</string>
     <string name="download_tasks">下载任务</string>
     <string name="download_concurrency_limit">最多同时下载 %1$d 首</string>
@@ -214,6 +216,8 @@
     <string name="library_last_synced">上次同步：%1$s</string>
     <string name="retry_action">重试</string>
     <string name="genre_song_count">%1$d 首歌曲</string>
+    <string name="empty_genres_title">暂无流派</string>
+    <string name="empty_genres_hint">歌曲添加流派标签后，会显示在这里</string>
     <string name="genre_no_songs">本地缓存中暂时没有这个流派的歌曲</string>
     <string name="sort_songs">歌曲排序</string>
     <string name="sort_current">排序：%1$s</string>
@@ -261,7 +265,6 @@
     <string name="remove_selected_songs_question">移除选中的歌曲？</string>
     <string name="remove_selected_songs_explanation">将从歌单中移除选中的 %1$d 首歌曲，歌曲文件不会被删除。</string>
     <string name="new_playlist">新建歌单</string>
-    <string name="new_playlist_subtitle">创建一个新的歌单</string>
     <string name="playlist_name">歌单名称</string>
     <string name="create_action">创建</string>
     <string name="rename_action">改名</string>

@@ -1,38 +1,50 @@
 # 界面图片说明
 
-## 当前界面（1.3.3）
+## 1.7.0 界面截图
 
-| 文件 | 内容 | 来源 |
+[本版截图](v1.7.0/)来自同一版本的 Android Debug 构建。首页、发现、我的和流派由实际应用连接设备本地的演示服务器生成。封面由测试代码用 Android Canvas 绘制，曲目、歌单、音乐人和账号均为虚构数据。下载与缓存截图由界面测试直接截取，文件信息和容量设置只截取了对话框。
+
+| 页面 | 截图 | 测试场景 |
 | --- | --- | --- |
-| ui-home-v1.3.3.png | 今天听什么：首页发现卡片、叠放封面推荐、最近添加 | 当前 Debug 应用直接截图 |
-| ui-mine-v1.3.3.png | 我的：画像与喜欢、紧凑离线入口、页内歌单 | 当前 Debug 应用直接截图 |
-
-截图使用浅色主题和未播放状态。演示服务器只在测试设备本地运行，曲目、音乐人、歌单与账号均为虚构数据；原创插画封面由测试代码用 Android Canvas 绘制，采用晨光、城市、海面、夜景、植物和远山六种不同主题。页面来自实际生产界面代码，未重绘或拼接截图中的控件。
-
-首页内容取决于曲库规模和播放记录：“发现音乐”需至少 20 首歌曲，左侧推荐可能显示“随便听听”或“好久不见”。未播放状态不会显示迷你播放器。静态截图不展示入场与按压动效。
+| 首页和我的 | [首页](v1.7.0/home.png) · [发现音乐](v1.7.0/discovery.png) · [我的](v1.7.0/mine.png) | 24 首曲目、虚构收听记录和共享歌单 |
+| 流派 | [浅色](v1.7.0/genres.png) · [深色](v1.7.0/genres-dark.png) | 同一组歌曲按流派汇总 |
+| 播放器 | [正在播放](v1.7.0/player.png) · [同步歌词](v1.7.0/lyrics.png) | 使用虚构歌曲和原创示例歌词，在 1 分 26 秒对比两种视图 |
+| 我的下载 | [下载任务](v1.7.0/tasks.png) · [已下载](v1.7.0/downloaded.png) · [文件信息](v1.7.0/file-info.png) | 30 首批量下载，以及单独的文件详情示例 |
+| 缓存管理 | [占用情况](v1.7.0/cache.png) · [自定义上限](v1.7.0/capacity.png) | 分项清理和重新打开容量设置 |
 
 ## 重新生成
 
-使用无真实账号登录的专用 Android 模拟器。截图测试默认跳过，必须显式启用；测试结束会退出演示账号并恢复原来的主题设置。
+使用空白专用模拟器，按实际情况替换设备序列号。不同场景独立使用测试数据，页面间的歌曲数量无须一致。请勿在已登录个人账号的手机上运行这些测试。
 
-在仓库根目录执行：
+在仓库根目录用 PowerShell 执行以下命令，图片输出到 `build/docs-preview`，检查后再更新对应版本目录。
 
 ```powershell
 .\gradlew.bat :app:assembleDebug :app:assembleDebugAndroidTest
-adb -s emulator-5554 install -r app/build/outputs/apk/debug/app-debug.apk
-adb -s emulator-5554 install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-adb -s emulator-5554 shell am instrument -w -e class com.cleartune.app.DocumentationScreenshotsTest -e documentationScreenshots true com.cleartune.app.test/androidx.test.runner.AndroidJUnitRunner
-adb -s emulator-5554 pull /sdcard/Android/data/com.cleartune.app/files/documentation/ui-home-v1.3.3.png screenshots/ui-home-v1.3.3.png
-adb -s emulator-5554 pull /sdcard/Android/data/com.cleartune.app/files/documentation/ui-mine-v1.3.3.png screenshots/ui-mine-v1.3.3.png
-```
+$device = 'emulator-5554'
+$runner = 'com.cleartune.app.test/androidx.test.runner.AndroidJUnitRunner'
+$dest = 'build/docs-preview'
+New-Item -ItemType Directory -Force -Path $dest
+adb -s $device install -t -r app/build/outputs/apk/debug/app-debug.apk
+adb -s $device install -t -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb -s $device shell am instrument -w -e class com.cleartune.app.DocumentationScreenshotsTest -e documentationScreenshots true $runner
+adb -s $device shell am instrument -w -e class com.cleartune.app.PlayerMenusValidationTest#capturePlayerForDocumentation -e documentationScreenshots true $runner
+adb -s $device pull /sdcard/Android/data/com.cleartune.app/files/documentation/. $dest
 
-设备序列号按实际情况替换。不要为生成截图卸载真实手机上的应用，也不要将真实账号或私人曲库截图直接提交到仓库。
+$classes = 'com.cleartune.app.CacheManagementUiTest,com.cleartune.app.RecentUiChangesTest#fileInfoShowsReadableLocationAndKeepsTechnicalDetailsCollapsed,com.cleartune.app.download.DownloadPipelineTest#largeBatchKeepsOrderAndDownloadsEachSongOnceWithThreeTransfers'
+adb -s $device shell am instrument -w -e class $classes -e captureBatch true $runner
+$images = @{
+  'batch-30-queue' = 'tasks'
+  'batch-30-files' = 'downloaded'
+  'file-info-available' = 'file-info'
+  'cache-ui-overview' = 'cache'
+  'cache-ui-custom' = 'capacity'
+}
+foreach ($name in $images.Keys) {
+  $path = Join-Path $dest ($images[$name] + '.png')
+  python -c "import pathlib,subprocess,sys; pathlib.Path(sys.argv[1]).write_bytes(subprocess.check_output(['adb','-s',sys.argv[2],'exec-out','run-as','com.cleartune.app','cat','cache/'+sys.argv[3]+'.png']))" $path $device $name
+}
+```
 
 ## 历史图片与概念图
 
-- ui-home-sanitized.png、ui-player-sanitized.png、ui-queue-sanitized.png：早期脱敏参考图，不作为 1.3.3 实机界面的依据。
-- ui-library-redesign-v1.png、ui-library-redesign-v2.png：音乐库设计方案，不等同于已实现界面。
-- product-overview.png：早期产品概念插图，README 不再将其作为当前界面展示。
-- private-library.png：私人音乐服务器关系示意图，不是应用截图。
-
-历史图片保留以避免破坏已有引用；更新界面文档时优先使用带版本号的真实截图。
+保留旧图片以便查阅历史版本和设计记录。带 `v1.3.3` 的图片为旧版实拍，`my-downloads/` 记录了下载功能的开发过程。`ui-library-redesign-*` 和 `product-overview.png` 为设计稿，`private-library.png` 为服务器关系示意图。

@@ -1,6 +1,7 @@
 package com.cleartune.app.library
 
 import java.util.Locale
+import java.text.Collator
 
 private val metadataIdentifierPattern = Regex("^\\d+(?:[_:/-]\\d+)+$")
 private val singleLetterMetadataPattern = Regex("^[A-Za-z]$")
@@ -81,3 +82,21 @@ private fun genreComparisonKey(value: String): String = value
     .lowercase(Locale.ROOT)
     .replace(whitespacePattern, " ")
     .trim()
+
+internal data class GenreSummary(val name: String, val count: Int)
+
+internal fun genreSummaries(labels: List<String>, songGenres: Sequence<String?>, locale: Locale): List<GenreSummary> {
+    val names = labels.associateByTo(linkedMapOf(), ::genreComparisonKey)
+    val counts = mutableMapOf<String, Int>()
+    songGenres.forEach { raw ->
+        val label = normalizeGenreLabel(raw) ?: return@forEach
+        val key = genreComparisonKey(label)
+        names.putIfAbsent(key, label)
+        counts[key] = counts.getOrDefault(key, 0) + 1
+    }
+    val collator = Collator.getInstance(locale)
+    return counts.map { (key, count) -> GenreSummary(names.getValue(key), count) }
+        .sortedWith(compareBy<GenreSummary> { it.name == "其他" }
+            .thenByDescending { it.count }
+            .thenComparator { left, right -> collator.compare(left.name, right.name) })
+}

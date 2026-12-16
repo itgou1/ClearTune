@@ -29,6 +29,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -36,6 +37,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -91,6 +93,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material3.Button
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AlertDialog
@@ -1143,7 +1146,7 @@ private fun RecommendationCoverCell(
 }
 
 @Composable
-private fun MyScreen(
+internal fun MyScreen(
     profile: ServerProfile,
     playlists: List<Playlist>,
     viewModel: MusicViewModel,
@@ -1177,6 +1180,7 @@ private fun MyScreen(
         item {
             ClearTunePageHeader(title = stringResource(R.string.nav_my))
             ElevatedCard(
+                elevation = CardDefaults.elevatedCardElevation(defaultElevation = 0.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp),
@@ -1227,7 +1231,8 @@ private fun MyScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                    .padding(start = 20.dp, end = 20.dp, top = 14.dp)
+                    .height(IntrinsicSize.Min),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 MyFeatureCard(
@@ -1248,18 +1253,29 @@ private fun MyScreen(
             }
         }
         item {
-            ElevatedCard(modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 16.dp)) {
+            ElevatedCard(modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 14.dp)) {
                 val summary = listOfNotNull(
                     offlineCount?.let { stringResource(R.string.my_downloaded_count, it) },
                     if (downloadCount > 0) stringResource(R.string.download_task_count, downloadCount) else null,
                 ).joinToString(" · ")
-                MyDownloadEntry(
-                    modifier = Modifier.fillMaxWidth(),
+                MyActionRow(
                     icon = Icons.Rounded.Download,
                     title = stringResource(R.string.my_downloads),
                     subtitle = summary,
                     onClick = onDownloads,
                 )
+                if (shareCount > 0) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                    )
+                    MyActionRow(
+                        icon = Icons.Rounded.Share,
+                        title = stringResource(R.string.my_shares),
+                        subtitle = stringResource(R.string.my_share_link_count, shareCount),
+                        onClick = onMyShares,
+                    )
+                }
             }
         }
         item {
@@ -1288,14 +1304,12 @@ private fun MyScreen(
         if (playlists.isEmpty()) {
             item {
                 ElevatedCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
-                    Column(Modifier.fillMaxWidth().padding(20.dp)) {
-                        Text(stringResource(R.string.empty_playlists), style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            stringResource(R.string.new_playlist_subtitle),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    Text(
+                        stringResource(R.string.empty_playlists),
+                        modifier = Modifier.padding(16.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
@@ -1318,32 +1332,6 @@ private fun MyScreen(
                         modifier = Modifier.padding(horizontal = 14.dp),
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
                     )
-                }
-            }
-        }
-        if (shareCount > 0) {
-            item {
-                MySectionTitle("分享")
-                ElevatedCard(
-                    onClick = onMyShares,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Icons.Rounded.Share, contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary)
-                        Spacer(Modifier.width(14.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("我的分享", style = MaterialTheme.typography.titleMedium)
-                            Text("${shareCount} 条链接 · 管理有效期",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        Icon(Icons.Rounded.ChevronRight, contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
                 }
             }
         }
@@ -1397,26 +1385,27 @@ private fun MyFeatureCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 124.dp)
+                .heightIn(min = 100.dp)
+                .fillMaxHeight()
                 .drawBehind {
                     val radius = size.width * 0.55f
                     drawCircle(
                         color = secondaryArtwork,
                         radius = radius,
-                        center = Offset(size.width * 0.5f, size.height + radius * 0.65f),
+                        center = Offset(size.width * 0.5f, size.height + radius - 14.dp.toPx()),
                     )
                     drawCircle(
                         color = primaryArtwork,
                         radius = radius * 0.85f,
-                        center = Offset(if (alternateArtwork) size.width else 0f, size.height + radius * 0.4f),
+                        center = Offset(if (alternateArtwork) size.width else 0f, size.height + radius * 0.85f - 18.dp.toPx()),
                     )
                     drawCircle(
                         color = tertiaryArtwork,
                         radius = radius * 0.55f,
-                        center = Offset(size.width * if (alternateArtwork) 0.25f else 0.9f, size.height + radius * 0.15f),
+                        center = Offset(size.width * if (alternateArtwork) 0.25f else 0.9f, size.height + radius * 0.55f - 12.dp.toPx()),
                     )
                 }
-                .padding(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 48.dp),
+                .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 22.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Surface(shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
@@ -1429,8 +1418,6 @@ private fun MyFeatureCard(
                     title,
                     modifier = Modifier.weight(1f),
                     style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
                 Icon(Icons.Rounded.ChevronRight, contentDescription = null, modifier = Modifier.size(14.dp))
             }
@@ -1439,8 +1426,6 @@ private fun MyFeatureCard(
                 subtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -1453,26 +1438,14 @@ private enum class ServerConnectionState(val color: Color, val label: Int) {
 }
 
 @Composable
-private fun MySectionTitle(title: String) {
-    Text(
-        text = title,
-        style = MaterialTheme.typography.titleSmall,
-        color = MaterialTheme.colorScheme.primary,
-        fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 8.dp),
-    )
-}
-
-@Composable
-private fun MyDownloadEntry(
-    modifier: Modifier,
+private fun MyActionRow(
     icon: ImageVector,
     title: String,
     subtitle: String,
     onClick: () -> Unit,
 ) {
     Row(
-        modifier = modifier
+        modifier = Modifier.fillMaxWidth()
             .clickable(onClick = onClick)
             .heightIn(min = 68.dp)
             .padding(horizontal = 12.dp, vertical = 12.dp),
@@ -1490,13 +1463,9 @@ private fun MyDownloadEntry(
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (subtitle.isNotEmpty()) {
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         Icon(Icons.Rounded.ChevronRight, contentDescription = null)
     }
@@ -2294,26 +2263,7 @@ internal fun LibraryScreen(
                 2 -> LazyColumn(Modifier.fillMaxSize()) {
                     items(state.artists, key = { it.id }) { ArtistRow(it, viewModel, onArtist) }
                 }
-                3 -> LazyColumn(Modifier.fillMaxSize()) {
-                    items(genres) { genre ->
-                        ListItem(
-                            headlineContent = { Text(genre) },
-                            supportingContent = {
-                                Text(
-                                    stringResource(
-                                        R.string.genre_song_count,
-                                        state.songs.count { genreLabelsMatch(it.genre, genre) },
-                                    ),
-                                )
-                            },
-                            trailingContent = {
-                                Icon(Icons.Rounded.ChevronRight, contentDescription = null)
-                            },
-                            modifier = Modifier.clickable { onGenre(genre) },
-                        )
-                        HorizontalDivider()
-                    }
-                }
+                3 -> GenreGrid(genres, state.songs, onGenre)
                 4 -> if (viewModel.usesLocalFolders) {
                     val page by viewModel.localFolderPage.collectAsStateWithLifecycle()
                     LocalFolderBrowser(page, folderState.loading, folderState.errorMessage, viewModel::navigateFolder,

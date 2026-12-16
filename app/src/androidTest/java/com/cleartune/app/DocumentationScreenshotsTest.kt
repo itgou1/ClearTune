@@ -54,11 +54,13 @@ class DocumentationScreenshotsTest {
         val albums = titles.mapIndexed { i, title ->
             """{"id":"a$i","name":"$title","artist":"示例音乐人","coverArt":"${600 + i}","songCount":4,"duration":840,"created":"2026-09-01T00:00:00Z"}"""
         }.joinToString(",")
-        val songs = (0 until 24).map { i ->
-            """{"id":"s$i","title":"${titles[i % 6]} · ${i / 6 + 1}","artist":"示例音乐人","album":"${titles[i % 6]}","albumId":"a${i % 6}","coverArt":"${600 + i % 6}","duration":210,"suffix":"flac","genre":"${if (i >= 17) "Rock" else "Pop"}","playCount":${24 - i}}"""
+        val genres = List(8) { "Pop" } + List(5) { "Blues" } + List(4) { "Chinese Pop" } +
+            List(3) { "Country & Folk" } + listOf("电影原声与器乐配乐", "金属", "Other", "Other")
+        val songs = genres.indices.map { i ->
+            """{"id":"s$i","title":"${titles[i % 6]} · ${i / 6 + 1}","artist":"示例音乐人","album":"${titles[i % 6]}","albumId":"a${i % 6}","coverArt":"${600 + i % 6}","duration":210,"suffix":"flac","genre":"${genres[i]}","playCount":${24 - i}}"""
         }
         val covers = (0 until 6).map(::cover)
-        val response = """{"subsonic-response":{"status":"ok","version":"1.16.1","type":"test","albumList2":{"album":[$albums]},"artists":{"index":[]},"playlists":{"playlist":[{"id":"p1","name":"AI音乐","owner":"demo","songCount":36,"duration":9937,"coverArt":"601"},{"id":"p2","name":"AI音乐","owner":"示例用户","public":true,"songCount":36,"duration":9937,"coverArt":"601"},{"id":"p3","name":"偶尔听听","owner":"demo","songCount":188,"duration":45840,"coverArt":"602"}]},"searchResult3":{"song":[${songs.joinToString(",")}]},"starred2":{"song":[${songs.take(8).joinToString(",")}]},"genres":{"genre":[]},"musicFolders":{"musicFolder":[]},"playQueue":{"entry":[]}}}""".toByteArray()
+        val response = """{"subsonic-response":{"status":"ok","version":"1.16.1","type":"Navidrome","albumList2":{"album":[$albums]},"artists":{"index":[]},"playlists":{"playlist":[{"id":"p1","name":"通勤歌单","owner":"demo","songCount":36,"duration":9937,"coverArt":"601"},{"id":"p2","name":"周末电台","owner":"示例用户","public":true,"songCount":36,"duration":9937,"coverArt":"601"},{"id":"p3","name":"偶尔听听","owner":"demo","songCount":188,"duration":45840,"coverArt":"602"}]},"searchResult3":{"song":[${songs.joinToString(",")}]},"starred2":{"song":[${songs.take(8).joinToString(",")}]},"genres":{"genre":[]},"musicFolders":{"musicFolder":[]},"playQueue":{"entry":[]}}}""".toByteArray()
         val responder = thread(isDaemon = true) {
             while (!server.isClosed) {
                 val client = runCatching { server.accept() }.getOrNull() ?: break
@@ -135,15 +137,21 @@ class DocumentationScreenshotsTest {
                 capture("ui-my-shared-badge.png")
                 return
             }
-            capture("ui-home-v1.3.3.png")
+            capture("home.png")
             ui.onNodeWithText("发现音乐").performClick()
             ui.onNodeWithText("从喜欢出发").assertExists()
             ui.onNodeWithText("换个口味").assertExists()
             ui.onNodeWithText("好久不见").assertExists()
-            capture("ui-discovery-redesign.png")
+            capture("discovery.png")
             ui.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
             ui.onNodeWithText("我的").performClick()
-            capture("ui-mine-v1.3.3.png")
+            capture("mine.png")
+            ui.onNodeWithText("音乐库").performClick()
+            ui.onNodeWithText("流派").performClick()
+            ui.onNodeWithText("华语流行").assertExists()
+            capture("genres.png")
+            runBlocking { preferences.setThemeMode(ThemeMode.DARK) }
+            capture("genres-dark.png")
         } finally {
             if (auth.state.value is AuthUiState.Connected) {
                 ui.runOnIdle {

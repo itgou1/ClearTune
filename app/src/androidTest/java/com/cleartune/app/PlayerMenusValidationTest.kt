@@ -2,7 +2,9 @@ package com.cleartune.app
 
 import androidx.compose.runtime.*
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.lifecycle.ViewModelStore
@@ -18,6 +20,7 @@ import com.cleartune.core.designsystem.ClearTuneTheme
 import com.cleartune.core.model.*
 import com.cleartune.core.network.OpenSubsonicApiFactory
 import com.cleartune.core.player.PlayerUiState
+import com.cleartune.core.player.PlaybackStatus
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -30,6 +33,38 @@ class PlayerMenusValidationTest {
     private val first = Song("first", "菜单验证甲", artistId = "artist", artistName = "测试歌手", albumId = "album", albumName = "测试专辑")
     private val second = first.copy(id = "second", title = "菜单验证乙", starredAt = 1L)
     private val state = PlayerUiState(currentSong = first, currentIndex = 0, queue = listOf(first, second))
+
+    @Test fun capturePlayerForDocumentation() {
+        org.junit.Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("documentationScreenshots") == "true")
+        models { music, player ->
+            val song = first.copy(title = "山间来信", artistName = "林间回声", albumName = "春日慢车",
+                durationSeconds = 210, suffix = "flac", bitRate = 960, starredAt = 1L)
+            val current = state.copy(currentSong = song, queue = listOf(song), connected = true,
+                status = PlaybackStatus.PLAYING, positionMs = 86_000L, durationMs = 210_000L, bufferedPositionMs = 150_000L)
+            val lines = listOf(
+                "清晨的雾还没有散", "一列慢车绕过山弯", "窗边落下一小片蓝", "像你信纸上的海岸",
+                "我把昨天折成小船", "放进雨后的溪水间", "沿着春天走了很远", "听见风吹过了山涧",
+                "你说等到花开那天", "就在老车站再见面", "远处响起一声汽笛", "又有一封信寄往明天",
+            ).mapIndexed { index, text -> LyricLine(60_000L + index * 4_000L, text) }
+            val content = LyricsUiState(lyrics = Lyrics(song.id, true, lines))
+            ui.setContent {
+                ClearTuneTheme { NowPlayingScreen(current, player, music, content, false, {}, {}, {}, { _, _ -> }, {}) }
+            }
+            fun capture(name: String) {
+                ui.waitForIdle()
+                val folder = java.io.File(context.getExternalFilesDir(null), "documentation").apply { mkdirs() }
+                val bitmap = ui.onRoot().captureToImage().asAndroidBitmap()
+                java.io.File(folder, name).outputStream().use {
+                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+                }
+                bitmap.recycle()
+            }
+            capture("player.png")
+            ui.onNodeWithContentDescription(context.getString(R.string.lyrics)).performClick()
+            ui.onNodeWithText(lines[6].text, useUnmergedTree = true).assertIsDisplayed()
+            capture("lyrics.png")
+        }
+    }
 
     @Test fun tappingLyricsKeepsTheAreaOutsideTheCoverClear() = models { music, player ->
         val song = first.copy(coverArtId = "cover")
@@ -86,6 +121,50 @@ class PlayerMenusValidationTest {
         check(true)
         ui.onNodeWithContentDescription(context.getString(R.string.lyrics)).performClick()
         check(false)
+    }
+
+    @Test fun openingLyricsStartsAtCurrentLineAndPlaybackAnimatesTheNextLine() = models { music, player ->
+        val lyrics = Lyrics(first.id, true, List(80) { LyricLine(it * 1_000L, "Line $it") })
+        var content by mutableStateOf(LyricsUiState(loading = true))
+        var current by mutableStateOf(state.copy(positionMs = 40_000L, durationMs = 80_000L, status = PlaybackStatus.PAUSED))
+        ui.setContent {
+            ClearTuneTheme { NowPlayingScreen(current, player, music, content, false, {}, {}, {}, { _, _ -> }, {}) }
+        }
+        val toggle = ui.onNodeWithContentDescription(context.getString(R.string.lyrics))
+        fun scrollPosition(): Float = ui.onNode(hasScrollAction(), useUnmergedTree = true)
+            .fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+        fun assertStartsAt(index: Int) {
+            ui.mainClock.advanceTimeBy(32)
+            ui.onNodeWithText("Line $index", useUnmergedTree = true).assertIsDisplayed()
+            val initial = scrollPosition()
+            ui.mainClock.advanceTimeBy(1500)
+            assertEquals(initial, scrollPosition(), 0.001f)
+        }
+        toggle.performClick()
+        ui.onNodeWithText(context.getString(R.string.loading_lyrics)).assertIsDisplayed()
+        ui.mainClock.autoAdvance = false
+        try {
+            ui.runOnIdle { content = LyricsUiState(lyrics = lyrics) }
+            assertStartsAt(40)
+            toggle.performClick()
+            ui.mainClock.advanceTimeBy(600)
+            toggle.performClick()
+            assertStartsAt(40)
+            toggle.performClick()
+            ui.mainClock.advanceTimeBy(600)
+            ui.runOnIdle { current = current.copy(positionMs = 60_000L, status = PlaybackStatus.PLAYING) }
+            toggle.performClick()
+            assertStartsAt(60)
+            val before = scrollPosition()
+            ui.runOnIdle { current = current.copy(positionMs = 61_000L) }
+            val positions = List(12) { ui.mainClock.advanceTimeBy(16); scrollPosition() }
+            ui.mainClock.advanceTimeBy(1000)
+            val after = scrollPosition()
+            assertTrue("Expected intermediate positions when following the next line", positions.any { it > before && it < after })
+            ui.onNodeWithText("Line 61", useUnmergedTree = true).assertIsDisplayed()
+        } finally {
+            ui.mainClock.autoAdvance = true
+        }
     }
 
     @Test fun mainMenuHasCorrectOrderAndAlbumNavigation() = models { music, player ->

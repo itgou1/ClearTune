@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -97,6 +98,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -134,6 +137,7 @@ import androidx.compose.ui.zIndex
 import com.cleartune.app.library.MusicViewModel
 import com.cleartune.app.library.LyricsUiState
 import com.cleartune.app.player.PlayerViewModel
+import com.cleartune.core.model.LyricLine
 import com.cleartune.core.model.PlaybackMode
 import com.cleartune.core.player.PlaybackStatus
 import com.cleartune.core.player.PlayerUiState
@@ -394,7 +398,9 @@ internal fun NowPlayingScreen(
                             if (hero.lyricsVisible) {
                                 LyricsArtwork(
                                     lyricsState = lyricsState,
+                                    songId = hero.songId,
                                     positionMs = state.positionMs,
+                                    playing = state.status == PlaybackStatus.PLAYING,
                                     onRefresh = { song?.let(musicViewModel::refreshLyrics) },
                                     modifier = Modifier.fillMaxSize(),
                                 )
@@ -814,24 +820,17 @@ private fun AmbientWaveform(
 @Composable
 private fun LyricsArtwork(
     lyricsState: LyricsUiState,
+    songId: String,
     positionMs: Long,
+    playing: Boolean,
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val lines = lyricsState.lyrics?.lines.orEmpty()
-    val activeIndex = lines.indexOfLast { line ->
-        line.startMs?.let { it <= positionMs } == true
-    }
-    val listState = rememberLazyListState()
-    LaunchedEffect(lyricsState.lyrics, activeIndex) {
-        if (activeIndex >= 0) {
-            listState.animateScrollToItem(activeIndex, scrollOffset = -160)
-        }
-    }
+    val lyrics = lyricsState.lyrics
     Column(modifier = modifier) {
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
-                lyricsState.loading -> Column(
+                lyricsState.loading || (lyrics != null && lyrics.songId != songId) -> Column(
                     Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -840,36 +839,56 @@ private fun LyricsArtwork(
                     Spacer(Modifier.height(12.dp))
                     Text(stringResource(R.string.loading_lyrics))
                 }
-                lines.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                lyrics == null || lyrics.lines.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(lyricsState.message ?: stringResource(R.string.no_lyrics))
                 }
-                else -> LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 28.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    itemsIndexed(lines) { index, line ->
-                        Text(
-                            text = line.text,
-                            modifier = Modifier.fillMaxWidth(),
-                            style = if (index == activeIndex) {
-                                MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
-                            } else {
-                                MaterialTheme.typography.bodyLarge
-                            },
-                            textAlign = TextAlign.Center,
-                            color = if (index == activeIndex) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
-                    }
+                else -> key(lyrics) {
+                    ArtworkLyricLines(lyrics.lines, positionMs, playing)
                 }
             }
         }
         LyricsRefreshMenu(lyricsState, onRefresh)
+    }
+}
+
+@Composable
+private fun ArtworkLyricLines(lines: List<LyricLine>, positionMs: Long, playing: Boolean) {
+    val activeIndex = lines.indexOfLast { line -> line.startMs?.let { it <= positionMs } == true }
+    val targetIndex = activeIndex.coerceAtLeast(0)
+    val scrollOffset = if (targetIndex == 0) 0 else -160
+    // Start at the current verse on the first layout, including when lyrics arrive asynchronously.
+    val listState = remember { LazyListState(targetIndex, scrollOffset) }
+    var previousIndex by remember { mutableIntStateOf(activeIndex) }
+    LaunchedEffect(activeIndex) {
+        if (previousIndex == activeIndex) return@LaunchedEffect
+        val followNextLine = playing && activeIndex == previousIndex + 1
+        previousIndex = activeIndex
+        if (followNextLine) {
+            listState.animateScrollToItem(targetIndex, scrollOffset)
+        } else {
+            listState.scrollToItem(targetIndex, scrollOffset)
+        }
+    }
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        itemsIndexed(lines) { index, line ->
+            val active = index == activeIndex
+            Text(
+                text = line.text,
+                modifier = Modifier.fillMaxWidth(),
+                style = if (active) {
+                    MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
+                } else {
+                    MaterialTheme.typography.bodyLarge
+                },
+                textAlign = TextAlign.Center,
+                color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 
